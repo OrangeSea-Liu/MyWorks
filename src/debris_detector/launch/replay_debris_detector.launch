@@ -4,14 +4,14 @@
 
      常用可选参数：
        rate:=2.0          调整回放倍速（默认 1.0 原速）
-       wall_margin:=0.10  仓库/平墙走廊包改为 0.10（宽隧道默认 0.25）
+       wall_margin:=0.10  距墙内缩余量（已支持弧形墙沿墙追踪，默认统一 0.10m 无需手动调大）
        radar_en:=false    不带毫米波雷达的录包改为 false
        bag_path:=...      指定任意 rosbag 路径
 -->
 <launch>
   <arg name="bag_path" default="$(find fast_lio_global)/rosbags/mid360_reve_tunnel_20261201_213601.bag"/>
   <arg name="rate" default="1.0"/>
-  <arg name="wall_margin" default="0.25"/>
+  <arg name="wall_margin" default="0.10"/>
   <arg name="radar_en" default="true"/>
   <arg name="radar_joint_update_en" default="true"/>
   <arg name="rviz" default="true"/>

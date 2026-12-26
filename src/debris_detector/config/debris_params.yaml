@@ -18,9 +18,10 @@ x_max: 5.0
 ground_center_half_width: 0.40   # 估地面时取机头前方中轴带宽半宽 (m)
 ground_percentile: 5.0           # 地面高度取低分位 (%)
 use_parallel_wall_crop: false    # false=自适应过道/3×3仓库任意航向模式（推荐）；true=窄直走廊1D平行墙裁剪
-inspect_half_width: 2.50         # 自适应横向巡检最大半宽上限 (m)（2m走廊/3m仓库自动贴墙截断，宽隧道避开路缘石）
+inspect_half_width: 2.50         # 自适应横向巡检最大半宽上限 (m)（窄走廊/3m仓库/弧形隧道均自动贴墙截断，避开宽洞口路缘石）
 wall_z_min_above_ground: 1.25    # 高结构层下界（约 2m 高大型设备/墙体上半部，高于 1.2m 地面杂物）
 wall_z_max_above_ground: 2.20    # 高结构层上界
+wall_min_span: 0.0               # 高结构最小水平跨度 (m)：默认 0.0（所有 >1.25m 高体均扣除，防止静止站立的行人被误报为杂物；仅无人仓库需检高杂物时设为 0.90）
 wall_hist_bin_size: 0.03         # 平行墙模式直方图分辨率 (m)
 wall_search_min_y: 0.45          # 平行墙模式左右墙最小距离 (m)
 wall_search_max_y: 4.00          # 平行墙模式左右墙最大距离 (m)
@@ -42,6 +43,8 @@ min_max_dim: 0.15                # 最小最大边长 max(dx,dy,dz) (m)
 
 # 多帧时序确认、转弯防误报与终端报警节流
 confirm_frames: 6                # 同一世界位置连续检出帧数门槛（大于滑窗 5 帧，10 Hz 下 0.6s 确认，防单帧飞点）
+max_static_speed: 0.25           # 静态杂物最大允许世界系移速 (m/s)：超过此速度判定为动态目标（行人/移动车）不报杂物
+max_static_disp: 0.22            # 静态杂物最大允许世界系累计位移 (m)：移动超过此距离即永久标记为动态目标并屏蔽
 max_turn_yaw_rate_deg: 20.0      # 转弯偏航角速度门限 (°/s)：超过此角速度时暂停触发报警，防止转弯点云拖尾/新墙未扫全误报
 track_match_radius: 0.50         # 帧间团块匹配半径 (m)
 track_expire_sec: 1.0            # 跟踪目标超时清理 (s)

@@ -45,6 +45,7 @@ class CorridorDebrisDetector:
         self.inspect_half_w = float(rospy.get_param("~inspect_half_width", 2.50))
         self.wall_z_min = float(rospy.get_param("~wall_z_min_above_ground", 1.25))
         self.wall_z_max = float(rospy.get_param("~wall_z_max_above_ground", 2.20))
+        self.wall_min_span = float(rospy.get_param("~wall_min_span", 0.0))
         self.wall_bin = float(rospy.get_param("~wall_hist_bin_size", 0.03))
         self.wall_min_y = float(rospy.get_param("~wall_search_min_y", 0.45))
         self.wall_max_y = float(rospy.get_param("~wall_search_max_y", 4.00))
@@ -74,6 +75,8 @@ class CorridorDebrisDetector:
         ]
 
         self.confirm_frames = int(rospy.get_param("~confirm_frames", 6))
+        self.max_static_speed = float(rospy.get_param("~max_static_speed", 0.25))
+        self.max_static_disp = float(rospy.get_param("~max_static_disp", 0.22))
         self.max_turn_yaw_rate = math.radians(float(rospy.get_param("~max_turn_yaw_rate_deg", 20.0)))
         self.track_rad = float(rospy.get_param("~track_match_radius", 0.50))
         self.track_expire = float(rospy.get_param("~track_expire_sec", 2.5))
@@ -101,7 +104,10 @@ class CorridorDebrisDetector:
         self.odom_buf = deque(maxlen=100)  # (stamp_sec, x, y, z, yaw) for timestamp alignment
         self.cloud_buf = deque(maxlen=max(1, self.window_frames))
         self.tracks = []  # list of dicts: {pos_w, hits, last_t, dims, local_pos, yaw}
-        self.wall_mem = {}  # world 5cm 2D cell (wxi, wyi) -> last_seen_t
+        self.wall_mem = {}  # world 5cm 2D cell (wxi, wyi) -> last_seen_t (confirmed wall/equipment seeds only)
+        self.wall_tracked_mem = {}  # non-recursive world 5cm memory of downward-tracked curved wall cells
+        self.last_gnd_world = None  # (wax, way, wb) previous trusted world-frame ground plane
+        self.last_gnd_t = 0.0
         self.last_proc_t = 0.0
         self.last_print_t = 0.0
         self.frame_id = "planning_map"
@@ -233,6 +239,124 @@ class CorridorDebrisDetector:
         b = float(np.median(z_vec[used] - ax * arr[used, 0] - ay * arr[used, 1]))
         return ax, ay, b
 
+    def _stabilize_ground_plane(self, ax, ay, b, ox, oy, cy, sy, now):
+        """Guard against sudden upward ground jump when large debris/pallets occlude most of the floor.
+        Stores the trusted plane in world coordinates so continuous ramps never trigger false rejects,
+        and always allows downward updates immediately (cannot lock up)."""
+        x_mid = 0.5 * (self.x_min + self.x_max)
+        wx_mid = ox + cy * x_mid
+        wy_mid = oy + sy * x_mid
+        z_fit = ax * x_mid + b
+
+        if self.last_gnd_world is not None and self.last_gnd_t > 0.0:
+            dt = now - self.last_gnd_t
+            if 0.0 < dt < 2.0:
+                wax_p, way_p, wb_p = self.last_gnd_world
+                z_pred = wax_p * wx_mid + way_p * wy_mid + wb_p
+                max_up = max(0.08, 0.35 * dt)
+                if (z_fit - z_pred) > max_up:
+                    # Reject sudden upward jump (floor occluded by huge debris); project previous world plane
+                    ax_use = max(-0.25, min(0.25, wax_p * cy + way_p * sy))
+                    ay_use = max(-0.18, min(0.18, -wax_p * sy + way_p * cy))
+                    b_use = wax_p * ox + way_p * oy + wb_p
+                    return ax_use, ay_use, b_use
+
+        wax = ax * cy - ay * sy
+        way = ax * sy + ay * cy
+        wb = b - wax * ox - way * oy
+        self.last_gnd_world = (wax, way, wb)
+        self.last_gnd_t = now
+        return ax, ay, b
+
+    def _filter_isolated_high_blobs(self, wall_cur, mem_grid, cell):
+        """Keep only walls & large equipment in the high layer; exempt isolated small tall debris
+        (standing person, stepladder, tall stacked boxes < wall_min_span inside the aisle) so they
+        do not self-subtract. Returns (wall_keep_now, wall_save_to_mem)."""
+        if self.wall_min_span <= 0.0 or not np.any(wall_cur):
+            return wall_cur | mem_grid, wall_cur
+
+        nx, ny = wall_cur.shape
+        # Downsample 2x to 10cm coarse grid for ultra-fast (<0.2ms) 20cm gap-bridged connected components
+        cnx = (nx + 1) // 2
+        cny = (ny + 1) // 2
+        cur_c = np.zeros((cnx, cny), dtype=bool)
+        mem_c = np.zeros((cnx, cny), dtype=bool)
+        ix_c, iy_c = np.nonzero(wall_cur)
+        cur_c[ix_c >> 1, iy_c >> 1] = True
+        if np.any(mem_grid):
+            mx_c, my_c = np.nonzero(mem_grid)
+            mem_c[mx_c >> 1, my_c >> 1] = True
+
+        union_c = cur_c | mem_c
+        ux, uy = np.nonzero(union_c)
+        if len(ux) == 0:
+            return mem_grid.copy(), np.zeros_like(wall_cur, dtype=bool)
+
+        # Bridge up to 30cm (3 coarse cells) scan-ring gaps along distant walls so walls never fragment
+        pts_set = set(zip(ux.tolist(), uy.tolist()))
+        visited = set()
+        keep_c = np.zeros((cnx, cny), dtype=bool)
+        save_c = np.zeros((cnx, cny), dtype=bool)
+        c_step = cell * 2.0
+        nbs = [
+            (dx, dy)
+            for dx in range(-3, 4)
+            for dy in range(-3, 4)
+            if (dx != 0 or dy != 0) and (dx * dx + dy * dy <= 10)
+        ]
+
+        for start in pts_set:
+            if start in visited:
+                continue
+            stack = [start]
+            visited.add(start)
+            comp = []
+            min_x = max_x = start[0]
+            min_y = max_y = start[1]
+            has_mem = False
+            while stack:
+                cx, cy_i = stack.pop()
+                comp.append((cx, cy_i))
+                if cx < min_x:
+                    min_x = cx
+                elif cx > max_x:
+                    max_x = cx
+                if cy_i < min_y:
+                    min_y = cy_i
+                elif cy_i > max_y:
+                    max_y = cy_i
+                if mem_c[cx, cy_i]:
+                    has_mem = True
+                for dx, dy in nbs:
+                    nb = (cx + dx, cy_i + dy)
+                    if nb in pts_set and nb not in visited:
+                        visited.add(nb)
+                        stack.append(nb)
+
+            span_x = (max_x - min_x + 1) * c_step
+            span_y = (max_y - min_y + 1) * c_step
+            is_large = max(span_x, span_y) >= self.wall_min_span
+            touches_border = (min_x <= 1) or (max_x >= cnx - 2) or (min_y <= 1) or (max_y >= cny - 2)
+
+            if is_large or has_mem or touches_border:
+                for cx, cy_i in comp:
+                    keep_c[cx, cy_i] = True
+                # Only memorize confirmed large/wall-connected components (never small border tips like entering people)
+                if is_large or has_mem:
+                    for cx, cy_i in comp:
+                        save_c[cx, cy_i] = True
+
+        # Map coarse keep/save masks back to fine 5cm grid
+        keep_fine = mem_grid.copy()
+        save_fine = np.zeros_like(wall_cur, dtype=bool)
+        kept_idx = keep_c[ix_c >> 1, iy_c >> 1]
+        if np.any(kept_idx):
+            keep_fine[ix_c[kept_idx], iy_c[kept_idx]] = True
+        saved_idx = save_c[ix_c >> 1, iy_c >> 1]
+        if np.any(saved_idx):
+            save_fine[ix_c[saved_idx], iy_c[saved_idx]] = True
+        return keep_fine, save_fine
+
     def _filter_by_high_wall_mask(self, pts_loc, z_rel, y_min_roi, y_max_roi, ox, oy, cy, sy, now):
         """2D top-down high-vs-low structure mask with 2.5s world-frame memory (heading-independent for 3x3 warehouse & turns)."""
         cell = 0.05
@@ -259,11 +383,36 @@ class CorridorDebrisDetector:
             np.add.at(hi_cnt, (hix, hiy), 1)
 
         # Require >=2 points per 5cm cell to ignore single stray dust specks
-        wall_raw = hi_cnt >= 2
+        wall_cur = hi_cnt >= 2
 
-        # 2. Update & recall world-frame short-term high-wall memory (prevents near-range tilt blind spots)
+        # 2. Recall confirmed high-wall world memory, filter out isolated small tall debris (< wall_min_span),
+        #    and save only confirmed wall/large-equipment cells back into world memory.
+        mem_grid = np.zeros((nx, ny), dtype=bool)
+        if self.wall_mem_sec > 0.0 and self.wall_mem:
+            cutoff = now - self.wall_mem_sec
+            expired = [k for k, ts in self.wall_mem.items() if ts < cutoff]
+            for k in expired:
+                del self.wall_mem[k]
+            if self.wall_mem:
+                keys = np.fromiter(
+                    (v for pair in self.wall_mem.keys() for v in pair),
+                    dtype=np.int32,
+                    count=2 * len(self.wall_mem),
+                ).reshape(-1, 2)
+                mdx = (keys[:, 0] + 0.5) * cell - ox
+                mdy = (keys[:, 1] + 0.5) * cell - oy
+                mlx = cy * mdx + sy * mdy
+                mly = -sy * mdx + cy * mdy
+                mm = (mlx >= x0) & (mlx < x1) & (mly >= y0) & (mly < y1)
+                if np.any(mm):
+                    mix = np.floor((mlx[mm] - x0) / cell).astype(np.int32)
+                    miy = np.floor((mly[mm] - y0) / cell).astype(np.int32)
+                    mem_grid[mix, miy] = True
+
+        wall_raw, wall_to_save = self._filter_isolated_high_blobs(wall_cur, mem_grid, cell)
+
         if self.wall_mem_sec > 0.0:
-            occ_ix, occ_iy = np.nonzero(wall_raw)
+            occ_ix, occ_iy = np.nonzero(wall_to_save)
             if len(occ_ix) > 0:
                 lx_c = x0 + (occ_ix + 0.5) * cell
                 ly_c = y0 + (occ_iy + 0.5) * cell
@@ -272,27 +421,65 @@ class CorridorDebrisDetector:
                 for a, b in zip(wx_i.tolist(), wy_i.tolist()):
                     self.wall_mem[(a, b)] = now
 
-            # Prune expired world cells & project active memory cells into current local grid
-            if self.wall_mem:
+        # 2.5 Fine-slice overlapping downward wall tracking (z = wall_z_min down to z_min):
+        # Step 0.10m with 0.20m overlapping window & 1-cell (5cm) dilation per step follows curved/horseshoe
+        # tunnel walls up to ~27 deg (~55cm inward shift across 1.1m drop) without bridging flush boxes!
+        wall_tracked = wall_raw.copy()
+        if np.any(wall_tracked):
+            in_xy = (
+                (pts_loc[:, 0] >= x0) & (pts_loc[:, 0] < x1)
+                & (pts_loc[:, 1] >= y0) & (pts_loc[:, 1] < y1)
+            )
+            z_step = 0.10
+            z_win = 0.20
+            z_cur = self.wall_z_min
+            while z_cur > self.z_min + 0.02:
+                z_bot = max(self.z_min, z_cur - z_win)
+                ml = in_xy & (z_rel >= z_bot) & (z_rel < z_cur + 0.05)
+                if np.any(ml):
+                    lpts = pts_loc[ml]
+                    lix_s = np.floor((lpts[:, 0] - x0) / cell).astype(np.int32)
+                    liy_s = np.floor((lpts[:, 1] - y0) / cell).astype(np.int32)
+                    layer_occ = np.zeros((nx, ny), dtype=bool)
+                    layer_occ[lix_s, liy_s] = True
+                    # Only absorb cells within 1 cell (5cm) of the wall tracked from layers above
+                    wall_tracked |= layer_occ & self._dilate_2d(wall_tracked, 1)
+                z_cur -= z_step
+
+        # Non-recursive world memory for tracked curved-wall cells: bridges near-range scan-ring FOV gaps
+        # without ever feeding back into wall_raw (so flush boxes are never progressively eroded).
+        if self.wall_mem_sec > 0.0:
+            t_ix, t_iy = np.nonzero(wall_tracked & ~wall_raw)
+            if len(t_ix) > 0:
+                tlx = x0 + (t_ix + 0.5) * cell
+                tly = y0 + (t_iy + 0.5) * cell
+                twx = np.floor((ox + cy * tlx - sy * tly) / cell).astype(np.int32)
+                twy = np.floor((oy + sy * tlx + cy * tly) / cell).astype(np.int32)
+                for a, b in zip(twx.tolist(), twy.tolist()):
+                    self.wall_tracked_mem[(a, b)] = now
+            if self.wall_tracked_mem:
                 cutoff = now - self.wall_mem_sec
-                expired = [k for k, ts in self.wall_mem.items() if ts < cutoff]
+                expired = [k for k, ts in self.wall_tracked_mem.items() if ts < cutoff]
                 for k in expired:
-                    del self.wall_mem[k]
-                if self.wall_mem:
-                    keys = np.fromiter((v for pair in self.wall_mem.keys() for v in pair),
-                                       dtype=np.int32, count=2 * len(self.wall_mem)).reshape(-1, 2)
-                    mdx = (keys[:, 0] + 0.5) * cell - ox
-                    mdy = (keys[:, 1] + 0.5) * cell - oy
-                    mlx = cy * mdx + sy * mdy
-                    mly = -sy * mdx + cy * mdy
-                    mm = (mlx >= x0) & (mlx < x1) & (mly >= y0) & (mly < y1)
-                    if np.any(mm):
-                        mix = np.floor((mlx[mm] - x0) / cell).astype(np.int32)
-                        miy = np.floor((mly[mm] - y0) / cell).astype(np.int32)
-                        wall_raw[mix, miy] = True
+                    del self.wall_tracked_mem[k]
+                if self.wall_tracked_mem:
+                    tkeys = np.fromiter(
+                        (v for pair in self.wall_tracked_mem.keys() for v in pair),
+                        dtype=np.int32,
+                        count=2 * len(self.wall_tracked_mem),
+                    ).reshape(-1, 2)
+                    tdx = (tkeys[:, 0] + 0.5) * cell - ox
+                    tdy = (tkeys[:, 1] + 0.5) * cell - oy
+                    tmlx = cy * tdx + sy * tdy
+                    tmly = -sy * tdx + cy * tdy
+                    tmm = (tmlx >= x0) & (tmlx < x1) & (tmly >= y0) & (tmly < y1)
+                    if np.any(tmm):
+                        tmix = np.floor((tmlx[tmm] - x0) / cell).astype(np.int32)
+                        tmiy = np.floor((tmly[tmm] - y0) / cell).astype(np.int32)
+                        wall_tracked[tmix, tmiy] = True
 
         pad = max(1, int(round(self.wall_margin / cell)))
-        wall_mask = self._dilate_2d(wall_raw, pad)
+        wall_mask = self._dilate_2d(wall_tracked, pad)
 
         # Center-outward per-row ray-stop on wall_mask: automatically adapts to 2m corridors,
         # 3m 3x3 warehouse aisles (at any yaw/turn), and 7m wide tunnels with zero width tuning!
@@ -460,6 +647,8 @@ class CorridorDebrisDetector:
             clusters.append({
                 "center_local": center,
                 "dims": dims,
+                "x_min": float(pmin[0]),
+                "x_max": float(pmax[0]),
                 "n_pts": tot_pts,
             })
         return clusters
@@ -513,6 +702,9 @@ class CorridorDebrisDetector:
             self.last_print_t = 0.0
             self.tracks.clear()
             self.wall_mem.clear()
+            self.wall_tracked_mem.clear()
+            self.last_gnd_world = None
+            self.last_gnd_t = 0.0
             self.alerted_spots.clear()
         if self.proc_interval > 0.0 and (now - self.last_proc_t) < 0.85 * self.proc_interval:
             return
@@ -540,8 +732,9 @@ class CorridorDebrisDetector:
             return
         pts_loc = np.column_stack((lx[m_roi], ly[m_roi], lz[m_roi]))
 
-        # 1. Estimate robust 2D ground plane z_gnd(x, y) = ax*x + ay*y + b (handles ramps + lateral camber/roll)
+        # 1. Estimate robust 2D ground plane z_gnd(x, y) = ax*x + ay*y + b + occlusion upward-jump guard
         g_ax, g_ay, g_intercept = self._estimate_ground_plane(pts_loc, min(self.inspect_half_w, 2.0))
+        g_ax, g_ay, g_intercept = self._stabilize_ground_plane(g_ax, g_ay, g_intercept, ox, oy, cy, sy, now)
         z_rel = pts_loc[:, 2] - (g_ax * pts_loc[:, 0] + g_ay * pts_loc[:, 1] + g_intercept)
 
         # 2. Lateral ROI bounds: adaptive free-aisle expansion up to inspect_half_w (or optional 1D parallel-wall crop)
@@ -562,8 +755,9 @@ class CorridorDebrisDetector:
         gnd_plane = (g_ax, g_ay, g_intercept)
 
         # Turn guard: during fast yaw turns, keep updating high-wall memory & boundary display above,
-        # but suppress debris confirmation to prevent rotational smear / newly-exposed wall false alarms.
+        # clear stale tracks, and suppress debris confirmation to prevent rotational smear / turn false alarms.
         if self.max_turn_yaw_rate > 0.0 and yaw_rate > self.max_turn_yaw_rate:
+            self.tracks.clear()
             self.pub_alert.publish(Bool(data=False))
             self._publish_debris_points(np.empty((0, 3), dtype=np.float32), msg.header.stamp, ox, oy, cy, sy)
             self._publish_markers([], msg.header.stamp, ox, oy, oz, cy, sy, y_min_roi, y_max_roi, gnd_plane, boundary_w, roi_poly_w, True)
@@ -605,14 +799,70 @@ class CorridorDebrisDetector:
                 tr["yaw"] = yaw
             else:
                 matched_ids.add(len(self.tracks))
-                self.tracks.append({
+                tr = {
                     "pos_w": pos_w,
                     "hits": 1,
                     "last_t": now,
                     "dims": cl["dims"],
                     "local_pos": cl["center_local"],
                     "yaw": yaw,
-                })
+                    "pos_hist": deque(maxlen=25),   # (t, wx, wy) when cleanly inside ROI
+                    "edge_hist": deque(maxlen=25),  # (t, ewx, ewy, mode) unclipped edge when touching x_min/x_max
+                    "is_dynamic": False,
+                }
+                self.tracks.append(tr)
+
+            # Static-vs-dynamic motion check in world XY (handles both interior and ROI x-clipped objects).
+            # Moving people / carts / forklifts (any height) are latched as dynamic and never reported as debris.
+            if (self.max_static_speed > 0.0 or self.max_static_disp > 0.0) and not tr["is_dynamic"]:
+                cl_xmin = cl.get("x_min", clx)
+                cl_xmax = cl.get("x_max", clx)
+                near_clip = cl_xmin <= self.x_min + 0.06
+                far_clip = cl_xmax >= self.x_max - 0.06
+
+                def _check_hist(hist, cur_x, cur_y):
+                    if len(hist) < 4:
+                        return False
+                    t0_h, x0_h, y0_h = hist[0]
+                    dt_h = now - t0_h
+                    disp = math.hypot(cur_x - x0_h, cur_y - y0_h)
+                    if self.max_static_disp > 0.0 and disp > self.max_static_disp:
+                        return True
+                    if (
+                        self.max_static_speed > 0.0
+                        and dt_h >= 0.45
+                        and disp >= 0.15
+                        and (disp / dt_h) > self.max_static_speed
+                    ):
+                        return True
+                    return False
+
+                if not near_clip and not far_clip:
+                    tr["pos_hist"].append((now, float(wx), float(wy)))
+                    if _check_hist(tr["pos_hist"], float(wx), float(wy)):
+                        tr["is_dynamic"] = True
+                elif near_clip ^ far_clip:
+                    # Track the UNCLIPPED edge in world XY so moving people grazing x_min/x_max are still caught
+                    ex_loc = cl_xmax if near_clip else cl_xmin
+                    ewx = float(ox + cy * ex_loc - sy * cly)
+                    ewy = float(oy + sy * ex_loc + cy * cly)
+                    mode = 1 if near_clip else 2
+                    if tr["edge_hist"] and tr["edge_hist"][-1][3] != mode:
+                        tr["edge_hist"].clear()
+                    tr["edge_hist"].append((now, ewx, ewy, mode))
+                    if len(tr["edge_hist"]) >= 4:
+                        t0_h, x0_h, y0_h, _ = tr["edge_hist"][0]
+                        dt_h = now - t0_h
+                        disp = math.hypot(ewx - x0_h, ewy - y0_h)
+                        if self.max_static_disp > 0.0 and disp > self.max_static_disp:
+                            tr["is_dynamic"] = True
+                        elif (
+                            self.max_static_speed > 0.0
+                            and dt_h >= 0.45
+                            and disp >= 0.15
+                            and (disp / dt_h) > self.max_static_speed
+                        ):
+                            tr["is_dynamic"] = True
 
         # Decay unmatched tracks so vanished obstacles don't falsely re-trigger on a single stray point
         kept_tracks = []
@@ -623,7 +873,10 @@ class CorridorDebrisDetector:
                 kept_tracks.append(tr)
         self.tracks = kept_tracks
 
-        confirmed = [tr for tr in self.tracks if tr["hits"] >= self.confirm_frames and tr["last_t"] == now]
+        confirmed = [
+            tr for tr in self.tracks
+            if tr["hits"] >= self.confirm_frames and tr["last_t"] == now and not tr.get("is_dynamic", False)
+        ]
         has_debris = len(confirmed) > 0
         self.pub_alert.publish(Bool(data=has_debris))
         self._publish_debris_points(deb_pts, msg.header.stamp, ox, oy, cy, sy)
