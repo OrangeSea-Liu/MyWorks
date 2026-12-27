@@ -10,6 +10,7 @@
 #include <geometry_msgs/Vector3Stamped.h>
 #include <nav_msgs/Odometry.h>
 #include <ros/ros.h>
+#include <sensor_msgs/LaserScan.h>
 #include <sensor_msgs/Range.h>
 #include <std_msgs/Float64MultiArray.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
@@ -53,6 +54,8 @@ class VelocityLimiter {
         max_acceleration_(params.param("max_horizontal_acceleration", 0.6)),
         braking_deceleration_(params.param("braking_deceleration", 0.30)),
         braking_delay_(params.param("braking_delay", 0.30)),
+        use_sector_scan_(params.param("use_sector_scan", true)),
+        sector_scan_topic_(params.param<std::string>("sector_scan_topic", kSectorScanTopic)),
         tf_listener_(tf_buffer_) {
     const std::array<double, 12> numeric{{stop_distance_, max_horizontal_,
         max_vertical_, range_timeout_, command_timeout_, tf_timeout_, odometry_timeout_,
@@ -106,6 +109,11 @@ class VelocityLimiter {
       range_subs_[i] = nh.subscribe<sensor_msgs::Range>(
           kRangeTopics[i], 1, [this, i](const sensor_msgs::Range::ConstPtr& msg) { ranges_[i] = msg; });
     }
+    if (use_sector_scan_ && !sector_scan_topic_.empty()) {
+      sector_scan_sub_ = nh.subscribe<sensor_msgs::LaserScan>(
+          sector_scan_topic_, 1,
+          [this](const sensor_msgs::LaserScan::ConstPtr& msg) { sector_scan_ = msg; });
+    }
   }
 
   void publish() {
@@ -131,14 +139,30 @@ class VelocityLimiter {
           (odometry_topic_.empty() || trackingState(output.header.stamp, rotation, velocity, measured, feedforward))) {
         const double front = speed_limits[kFront], rear = speed_limits[kRear];
         const double left = speed_limits[kLeft], right = speed_limits[kRight];
+        const auto sector_constraints =
+            use_sector_scan_
+                ? buildSectorConstraints(sector_scan_, output.header.stamp, range_timeout_,
+                                         stop_distance_, braking_deceleration_, braking_delay_,
+                                         max_horizontal_)
+                : std::vector<HalfSpaceConstraint>{};
         auto& linear = output.twist.linear;
         linear.x = clamp(velocity.x(), -rear, front);
         linear.y = clamp(velocity.y(), -right, left);
+        if (!sector_constraints.empty()) {
+          projectVelocityHalfSpaces(linear.x, linear.y, sector_constraints);
+          linear.x = clamp(linear.x, -rear, front);
+          linear.y = clamp(linear.y, -right, left);
+        }
         linear.z = clamp(velocity.z(), -max_vertical_, max_vertical_);
         limitHorizontal(linear, max_horizontal_);
         if (acceleration_pub_) {
           acceleration.accel.linear.x = limitedAcceleration(linear.x, measured.x(), feedforward.x(), rear, front);
           acceleration.accel.linear.y = limitedAcceleration(linear.y, measured.y(), feedforward.y(), right, left);
+          if (!sector_constraints.empty()) {
+            limitAccelerationHalfSpaces(acceleration.accel.linear.x, acceleration.accel.linear.y,
+                                        measured.x(), measured.y(), sector_constraints,
+                                        velocity_gain_);
+          }
           limitHorizontal(acceleration.accel.linear, max_acceleration_);
         }
       }
@@ -248,6 +272,10 @@ class VelocityLimiter {
   std::string odometry_topic_;
   double odometry_timeout_, position_gain_, velocity_gain_, max_acceleration_;
   double braking_deceleration_, braking_delay_;
+  bool use_sector_scan_;
+  std::string sector_scan_topic_;
+  ros::Subscriber sector_scan_sub_;
+  sensor_msgs::LaserScan::ConstPtr sector_scan_;
   tf2_ros::Buffer tf_buffer_;
   tf2_ros::TransformListener tf_listener_;
   ros::Publisher publisher_, acceleration_pub_, speed_limits_pub_, range_speed_pub_;

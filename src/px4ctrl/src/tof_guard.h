@@ -19,7 +19,8 @@ public:
         timeout_(nh.param("tof/range_timeout", 0.2)),
         braking_gain_(nh.param("tof/braking_gain", 2.0)),
         braking_deceleration_(nh.param("tof/braking_deceleration", 0.3)),
-        braking_delay_(nh.param("tof/braking_delay", 0.3))
+        braking_delay_(nh.param("tof/braking_delay", 0.3)),
+        use_sector_scan_(nh.param("tof/use_sector_scan", true))
   {
     if (!enabled_) return;
     const std::array<double, 7> config{{stop_, speed_, acceleration_, timeout_, braking_gain_,
@@ -36,6 +37,11 @@ public:
       subscribers_[i] = nh.subscribe<sensor_msgs::Range>(
           tof_velocity_guard::kRangeTopics[i], 1,
           [this, i](const sensor_msgs::Range::ConstPtr &msg) { ranges_[i] = msg; });
+    }
+    if (use_sector_scan_) {
+      sector_sub_ = nh.subscribe<sensor_msgs::LaserScan>(
+          tof_velocity_guard::kSectorScanTopic, 1,
+          [this](const sensor_msgs::LaserScan::ConstPtr &msg) { sector_scan_ = msg; });
     }
   }
 
@@ -62,6 +68,28 @@ public:
       emergency_brake(axis) = brake_backward - brake_forward;
       body_target(axis) = clamp(body_target(axis), -lower(axis), upper(axis));
     }
+    const auto sector_constraints =
+        use_sector_scan_
+            ? buildSectorConstraints(sector_scan_, now, timeout_, stop_,
+                                     braking_deceleration_, braking_delay_, speed_)
+            : std::vector<HalfSpaceConstraint>{};
+    if (!sector_constraints.empty()) {
+      double tx = body_target(0);
+      double ty = body_target(1);
+      projectVelocityHalfSpaces(tx, ty, sector_constraints);
+      body_target(0) = clamp(tx, -lower(0), upper(0));
+      body_target(1) = clamp(ty, -lower(1), upper(1));
+      // Check diagonal approach violation for emergency braking
+      for (const auto &c : sector_constraints) {
+        const double approach = body_velocity(0) * c.ux + body_velocity(1) * c.uy;
+        if (approach > 0.0 && approach >= c.max_speed) {
+          const double brake_mag =
+              c.max_speed == 0.0 ? std::min(acceleration_, braking_gain_ * approach) : acceleration_;
+          emergency_brake(0) -= brake_mag * c.ux;
+          emergency_brake(1) -= brake_mag * c.uy;
+        }
+      }
+    }
     const double target_speed = body_target.norm();
     if (target_speed > speed_)
       body_target *= speed_ / target_speed;
@@ -73,6 +101,14 @@ public:
       for (int axis = 0; axis < 2; ++axis) {
         body_accel(axis) = limitAcceleration(body_accel(axis), body_velocity(axis),
                                              lower(axis), upper(axis), braking_gain_);
+      }
+      if (!sector_constraints.empty()) {
+        double ax = body_accel(0);
+        double ay = body_accel(1);
+        limitAccelerationHalfSpaces(ax, ay, body_velocity(0), body_velocity(1),
+                                    sector_constraints, braking_gain_);
+        body_accel(0) = ax;
+        body_accel(1) = ay;
       }
     }
     const double accel_norm = body_accel.norm();
@@ -105,6 +141,9 @@ private:
   bool enabled_;
   double stop_, speed_, acceleration_, timeout_, braking_gain_;
   double braking_deceleration_, braking_delay_;
+  bool use_sector_scan_;
   std::array<ros::Subscriber, 4> subscribers_;
   std::array<sensor_msgs::Range::ConstPtr, 4> ranges_;
+  ros::Subscriber sector_sub_;
+  sensor_msgs::LaserScan::ConstPtr sector_scan_;
 };

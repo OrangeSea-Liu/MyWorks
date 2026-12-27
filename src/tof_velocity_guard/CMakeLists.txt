@@ -35,3 +35,12 @@ install(DIRECTORY launch/
 install(DIRECTORY include/${PROJECT_NAME}/
   DESTINATION ${CATKIN_PACKAGE_INCLUDE_DESTINATION}
 )
+
+if(CATKIN_ENABLE_TESTING)
+  catkin_add_gtest(test_tof2_safety test/test_tof2_safety.cpp)
+  if(TARGET test_tof2_safety)
+    set_target_properties(test_tof2_safety PROPERTIES CXX_STANDARD 14 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(test_tof2_safety PRIVATE include ${catkin_INCLUDE_DIRS})
+    target_link_libraries(test_tof2_safety ${catkin_LIBRARIES})
+  endif()
+endif()

@@ -5,7 +5,9 @@
   <arg name="start_serial" default="true" />
   <arg name="tof_enabled" default="true" />
   <arg name="port" default="/dev/ttyUSB0" />
-  <arg name="baud" default="115200" />
+  <arg name="protocol" default="tof1" />
+  <arg name="baud" default="$(eval 460800 if arg('protocol') == 'tof2' else 115200)" />
+  <arg name="imu_topic" default="/mavros/imu/data" />
   <arg name="goal_height" default="1.0" />
   <arg name="precision_land_enabled" default="false" />
   <arg name="odom_topic" default="$(eval '/body_odometry' if arg('precision_land_enabled') else '/Odometry')" />
@@ -26,6 +28,8 @@
   <include if="$(arg start_serial)" file="$(find tof_velocity_guard)/launch/serial_range.launch">
     <arg name="port" value="$(arg port)" />
     <arg name="baud" value="$(arg baud)" />
+    <arg name="protocol" value="$(arg protocol)" />
+    <arg name="imu_topic" value="$(arg imu_topic)" />
   </include>
 
   <include if="$(eval arg('fcu_url') != '')" file="$(find mavros)/launch/px4.launch">

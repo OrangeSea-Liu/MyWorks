@@ -1,10 +1,20 @@
 <launch>
   <arg name="port" default="/dev/ttyUSB0" />
-  <arg name="baud" default="115200" />
+  <!-- protocol: tof1 (VL53L0X ASCII) | tof2 (VL53L7CX binary 4x4/8x8) | legacy_csv -->
   <arg name="protocol" default="tof1" />
+  <arg name="baud" default="$(eval 460800 if arg('protocol') == 'tof2' else 115200)" />
   <arg name="min_range" default="0.03" />
-  <arg name="max_range" default="2.0" />
-  <arg name="field_of_view" default="0.44" />
+  <arg name="max_range" default="$(eval 3.5 if arg('protocol') == 'tof2' else 2.0)" />
+  <arg name="field_of_view" default="$(eval 1.0472 if arg('protocol') == 'tof2' else 0.44)" />
+  <arg name="body_frame" default="base_link" />
+  <arg name="imu_topic" default="/mavros/imu/data" />
+  <arg name="imu_timeout" default="0.5" />
+  <arg name="z_min_body" default="-0.35" />
+  <arg name="z_max_body" default="0.35" />
+  <arg name="min_consistent_zones" default="2" />
+  <arg name="cluster_tolerance_m" default="0.20" />
+  <arg name="flip_vertical" default="false" />
+  <arg name="flip_horizontal" default="false" />
 
   <node pkg="tof_velocity_guard" type="serial_range_node" name="tof" output="screen">
     <param name="port" type="str" value="$(arg port)" />
@@ -13,5 +23,14 @@
     <param name="min_range" type="double" value="$(arg min_range)" />
     <param name="max_range" type="double" value="$(arg max_range)" />
     <param name="field_of_view" type="double" value="$(arg field_of_view)" />
+    <param name="body_frame" type="str" value="$(arg body_frame)" />
+    <param name="imu_topic" type="str" value="$(arg imu_topic)" />
+    <param name="imu_timeout" type="double" value="$(arg imu_timeout)" />
+    <param name="z_min_body" type="double" value="$(arg z_min_body)" />
+    <param name="z_max_body" type="double" value="$(arg z_max_body)" />
+    <param name="min_consistent_zones" type="int" value="$(arg min_consistent_zones)" />
+    <param name="cluster_tolerance_m" type="double" value="$(arg cluster_tolerance_m)" />
+    <param name="flip_vertical" type="bool" value="$(arg flip_vertical)" />
+    <param name="flip_horizontal" type="bool" value="$(arg flip_horizontal)" />
   </node>
 </launch>
