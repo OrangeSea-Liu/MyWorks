@@ -12,11 +12,11 @@
   <arg name="fcu_url" default="/dev/ttyACM0:921600"/>
   <arg name="ctrl_config" default="$(find px4ctrl)/config/ctrl_param_fpv.yaml"/>
 
-  <arg name="max_vel" default="1.0"/>
-  <arg name="max_acc" default="1.0"/>
-  <arg name="goal_height" default="1.2"/>
-  <arg name="ground_height" default="-0.15"/>
-  <arg name="obstacles_inflation" default="0.25"/>
+  <arg name="max_vel" default="0.6"/>
+  <arg name="max_acc" default="0.8"/>
+  <arg name="goal_height" default="1.0"/>
+  <arg name="ground_height" default="-0.12"/>
+  <arg name="obstacles_inflation" default="0.48"/>
   <arg name="map_size_x" default="40.0"/>
   <arg name="map_size_y" default="40.0"/>
   <arg name="map_size_z" default="4.0"/>
@@ -59,7 +59,7 @@
 
   <!-- 4. 可选地面站 RViz -->
   <node if="$(arg rviz)" pkg="rviz" type="rviz" name="rviz"
-        args="-d /home/ym/Desktop/lhy/MyWorks/test/integration/mid360_reve/replay_ego.rviz">
+        args="-d $(find fast_lio_global)/../../test/integration/mid360_reve/replay_ego.rviz">
     <env name="DISABLE_ROS1_EOL_WARNINGS" value="1"/>
   </node>
 </launch>

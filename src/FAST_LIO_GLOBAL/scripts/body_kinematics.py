@@ -52,6 +52,8 @@ class BodyKinematicsNode:
         self.vehicle_tf = tf2_ros.TransformBroadcaster()
         self.publisher = rospy.Publisher("/body_kinematics", BodyKinematics, queue_size=10)
         self.odom_pub = rospy.Publisher("/body_odometry", Odometry, queue_size=10)
+        self.publish_vision = rospy.get_param("~publish_vision_pose", True)
+        self.vision_pub = rospy.Publisher("/mavros/vision_pose/pose", PoseStamped, queue_size=10)
         self.path_pub = rospy.Publisher("/body_path", Path, queue_size=2)
         self.body_path = Path()
         self.body_path.header.frame_id = "planning_map"
@@ -192,6 +194,12 @@ class BodyKinematicsNode:
         pose_stamped = PoseStamped()
         pose_stamped.header = odom.header
         pose_stamped.pose = odom.pose.pose
+        if self.publish_vision:
+            vision_pose = PoseStamped()
+            vision_pose.header.stamp = stamp
+            vision_pose.header.frame_id = "map"
+            vision_pose.pose = odom.pose.pose
+            self.vision_pub.publish(vision_pose)
         self.body_path.header.stamp = stamp
         self.body_path.poses.append(pose_stamped)
         self.path_pub.publish(self.body_path)

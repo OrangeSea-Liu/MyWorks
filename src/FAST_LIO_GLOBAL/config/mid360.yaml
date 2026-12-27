@@ -8,7 +8,7 @@ common:
 preprocess:
     lidar_type: 1                # 1 for Livox serials LiDAR, 2 for Velodyne LiDAR, 3 for ouster LiDAR, 
     scan_line: 4
-    blind: 0.5
+    blind: 0.55
 
 mapping:
     acc_cov: 0.1
@@ -25,9 +25,10 @@ mapping:
                    0.0, 0.0, 1.0 ]
 
 body_kinematics:
-    # MID360 内置 IMU 在机体 FLU 中的位置（米）和安装姿态（度，sxyz：180° 偏航反装 + 机头前倾 25°）。
-    imu_position: [-0.00875224, -0.02329, 0.04225897]
-    imu_rpy_deg: [0.0, -25.0, 180.0]
+    # MID360 内置 IMU 在机体 FLU 中的位置（米）和安装姿态（度，sxyz：正向安装 0° 偏航 + 机头低头前倾 25°）。
+    # （注：旧反装支架参数备查：imu_position: [-0.00875224, -0.02329, 0.04225897], imu_rpy_deg: [0.0, -25.0, 180.0]）
+    imu_position: [0.01119, 0.02329, 0.03296]
+    imu_rpy_deg: [0.0, 25.0, 0.0]
 
 publish:
     path_en:  false
