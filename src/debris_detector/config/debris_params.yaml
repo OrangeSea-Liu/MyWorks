@@ -57,3 +57,4 @@ audio_new_cooldown_sec: 0.5      # 发现新杂物时的最小间隔 (s)（当�
 alert_same_radius: 0.80          # 世界坐标半径内视为同一个杂物 (m)
 audio_pulse_sink: "alsa_output.platform-es8388-sound.stereo-fallback"
 audio_alsa_device: "plughw:rockchipes8388,0"
+audio_speaker_volume: 17         # ES8388 Output 2 左声道音量 (0~33，右声道自动置 0 防差分抵消)

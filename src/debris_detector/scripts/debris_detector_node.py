@@ -97,6 +97,7 @@ class CorridorDebrisDetector:
             rospy.get_param("~audio_pulse_sink", "alsa_output.platform-es8388-sound.stereo-fallback")
         )
         self.audio_alsa_dev = str(rospy.get_param("~audio_alsa_device", "plughw:rockchipes8388,0"))
+        self.audio_spk_vol = int(rospy.get_param("~audio_speaker_volume", 17))
         self.last_audio_wall_t = 0.0
         self.audio_proc = None
         self.alerted_spots = []  # list of [pos_w, last_alert_wall_t] for per-debris cooldown
@@ -953,7 +954,11 @@ class CorridorDebrisDetector:
 
         self.last_audio_wall_t = wall_now
         if self.audio_en and os.path.isfile(self.audio_file):
+            # Orange Pi 5 Plus ES8388: re-apply Speaker + left-only Output 2 before playback
+            # to avoid PulseAudio idle-reset to 0 and differential LOUT2-ROUT2 cancellation.
             cmd = (
+                f"amixer -q -c rockchipes8388 sset 'Speaker' on 2>/dev/null; "
+                f"amixer -q -c rockchipes8388 sset 'Output 2' {self.audio_spk_vol},0 2>/dev/null; "
                 f'paplay --device="{self.audio_pulse_sink}" "{self.audio_file}" 2>/dev/null '
                 f'|| aplay -q -D "{self.audio_alsa_dev}" "{self.audio_file}" 2>/dev/null'
             )
