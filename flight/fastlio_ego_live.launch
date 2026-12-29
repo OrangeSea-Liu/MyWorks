@@ -3,20 +3,20 @@
        source /opt/ros/noetic/setup.bash && source /home/orangepi/MyWorks/devel/setup.bash
        roslaunch /home/orangepi/MyWorks/flight/fastlio_ego_live.launch
      用法（实飞含 MAVROS + px4ctrl + 毫米波雷达联合 IESKF）：
-       roslaunch /home/orangepi/MyWorks/flight/fastlio_ego_live.launch start_px4:=true radar_en:=true fcu_url:=/dev/ttyACM0:921600
+       roslaunch /home/orangepi/MyWorks/flight/fastlio_ego_live.launch start_px4:=true radar_en:=true fcu_url:=/dev/ttyS6:921600
 -->
 <launch>
   <arg name="start_driver" default="true"/>
   <arg name="radar_en" default="false"/>
   <arg name="loop_backend" default="false"/>
   <arg name="start_px4" default="false"/>
-  <arg name="fcu_url" default="/dev/ttyACM0:921600"/>
+  <arg name="fcu_url" default="/dev/ttyS6:921600"/>
   <arg name="ctrl_config" default="$(find px4ctrl)/config/ctrl_param_fpv.yaml"/>
 
   <arg name="max_vel" default="0.6"/>
   <arg name="max_acc" default="0.8"/>
   <arg name="goal_height" default="1.0"/>
-  <arg name="ground_height" default="-0.12"/>
+  <arg name="ground_height" default="-0.02"/>
   <arg name="obstacles_inflation" default="0.48"/>
   <arg name="map_size_x" default="40.0"/>
   <arg name="map_size_y" default="40.0"/>
