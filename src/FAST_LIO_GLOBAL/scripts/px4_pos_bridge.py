@@ -18,6 +18,7 @@ import math
 import rospy
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
+from std_msgs.msg import Bool
 from mavros_msgs.msg import PositionTarget, State
 from quadrotor_msgs.msg import PositionCommand
 
@@ -32,6 +33,10 @@ def clamp(val, lo, hi):
     return max(lo, min(hi, val))
 
 
+def wrap_angle(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
 def is_finite_vec3(v):
     return math.isfinite(v.x) and math.isfinite(v.y) and math.isfinite(v.z)
 
@@ -40,12 +45,14 @@ class Px4PosBridge:
     def __init__(self):
         self.rate_hz = rospy.get_param("~rate_hz", 30.0)
         self.cmd_timeout = rospy.get_param("~cmd_timeout", 0.5)
+        self.planner_timeout = rospy.get_param("~planner_timeout", 0.5)
         self.min_height = rospy.get_param("~min_height", 0.40)
         self.max_height = rospy.get_param("~max_height", 2.50)
         self.max_vel_xy = rospy.get_param("~max_vel_xy", 2.0)
         self.max_vel_z = rospy.get_param("~max_vel_z", 1.0)
         self.max_acc = rospy.get_param("~max_acc", 3.0)
         self.max_pos_jump = rospy.get_param("~max_pos_jump", 0.80)
+        self.max_yaw_rate = rospy.get_param("~max_yaw_rate", 0.78)  # ~45 deg/s smooth yaw limit
         self.use_acc_ff = rospy.get_param("~use_acc_ff", False)
 
         self.fcu_state = State()
@@ -62,6 +69,9 @@ class Px4PosBridge:
         self.last_cmd_stamp = rospy.Time(0)
         self.last_mission_pose = None  # (x, y, z, yaw) from /mission/takeoff_target
         self.last_mission_stamp = rospy.Time(0)
+        self.has_planner_hb = False
+        self.last_planner_hb_stamp = rospy.Time(0)
+        self.emergency_hover = False
         self.was_offboard = False
         self.blocked_traj_id = None
         self.mode_tag = "INIT"
@@ -78,6 +88,12 @@ class Px4PosBridge:
         rospy.Subscriber("/position_cmd", PositionCommand, self._cmd_cb, queue_size=10)
         rospy.Subscriber(
             "/mission/takeoff_target", PoseStamped, self._mission_pose_cb, queue_size=10
+        )
+        rospy.Subscriber(
+            "/planning/data_display", rospy.AnyMsg, self._planner_hb_cb, queue_size=10
+        )
+        rospy.Subscriber(
+            "/flight/emergency_hover", Bool, self._emergency_hover_cb, queue_size=10
         )
 
         rospy.loginfo(
@@ -130,6 +146,17 @@ class Px4PosBridge:
         z = clamp(p.z, -0.20, self.max_height)
         self.last_mission_pose = (p.x, p.y, z, quat_to_yaw(msg.pose.orientation))
         self.last_mission_stamp = rospy.Time.now()
+
+    def _planner_hb_cb(self, _msg):
+        self.has_planner_hb = True
+        self.last_planner_hb_stamp = rospy.Time.now()
+
+    def _emergency_hover_cb(self, msg):
+        self.emergency_hover = bool(msg.data)
+        if self.emergency_hover:
+            rospy.logerr("[px4_pos_bridge] EMERGENCY_HOVER triggered! Locking current hover pose.")
+        else:
+            rospy.loginfo("[px4_pos_bridge] EMERGENCY_HOVER cleared.")
 
     def _current_pose(self, now):
         if self.has_fcu_pose and (now - self.fcu_pose_stamp).to_sec() < 1.0:
@@ -202,8 +229,15 @@ class Px4PosBridge:
         msg.acceleration_or_force.y = ay
         msg.acceleration_or_force.z = az
         msg.yaw = cmd.yaw
-        msg.yaw_rate = clamp(cmd.yaw_dot, -1.5, 1.5)
-        return msg, (x, y, z, cmd.yaw)
+        msg.yaw_rate = clamp(cmd.yaw_dot, -self.max_yaw_rate, self.max_yaw_rate)
+        if self.hover_pose is not None:
+            dt = 1.0 / max(1.0, self.rate_hz)
+            max_step = self.max_yaw_rate * dt
+            dyaw = wrap_angle(cmd.yaw - self.hover_pose[3])
+            smooth_yaw = wrap_angle(self.hover_pose[3] + clamp(dyaw, -max_step, max_step))
+            msg.yaw = smooth_yaw
+            msg.yaw_rate = clamp(dyaw / dt, -self.max_yaw_rate, self.max_yaw_rate)
+        return msg, (x, y, z, msg.yaw)
 
     def spin(self):
         rate = rospy.Rate(self.rate_hz)
@@ -214,6 +248,7 @@ class Px4PosBridge:
 
             if not in_offboard:
                 self.was_offboard = False
+                self.emergency_hover = False
                 if self.last_cmd is not None:
                     self.blocked_traj_id = self.last_cmd.trajectory_id
                 if cur is not None:
@@ -244,9 +279,20 @@ class Px4PosBridge:
             if self.hover_pose is None:
                 self.hover_pose = cur
 
+            # Highest-priority software guard: mandatory emergency hover
+            if self.emergency_hover:
+                self._set_mode_tag("EMERGENCY_HOVER", "/flight/emergency_hover=True")
+                self.pub_raw.publish(self._build_hover_msg(now, self.hover_pose))
+                rate.sleep()
+                continue
+
             mission_fresh = (
                 self.last_mission_pose is not None
                 and (now - self.last_mission_stamp).to_sec() <= self.cmd_timeout
+            )
+            planner_alive = (
+                not self.has_planner_hb
+                or (now - self.last_planner_hb_stamp).to_sec() <= self.planner_timeout
             )
             cmd_is_blocked = (
                 self.last_cmd is not None
@@ -255,6 +301,7 @@ class Px4PosBridge:
             )
             cmd_fresh = (
                 self.last_cmd is not None
+                and planner_alive
                 and not cmd_is_blocked
                 and (now - self.last_cmd_stamp).to_sec() <= self.cmd_timeout
             )
@@ -287,7 +334,14 @@ class Px4PosBridge:
                     self._set_mode_tag("TRACKING_EGO")
                     self.pub_raw.publish(msg)
             else:
-                if cmd_is_blocked:
+                if not planner_alive:
+                    rospy.logerr_throttle(
+                        2.0,
+                        "[px4_pos_bridge] ego_planner_node heartbeat lost (>%.2fs)! Locking HOVER_HOLD.",
+                        self.planner_timeout,
+                    )
+                    reason = f"planner heartbeat lost > {self.planner_timeout:.2f}s"
+                elif cmd_is_blocked:
                     reason = f"ignored stale/blocked traj_id={self.blocked_traj_id}"
                 elif self.last_cmd is None:
                     reason = "no /position_cmd yet"
