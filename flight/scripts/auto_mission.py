@@ -179,6 +179,12 @@ class AutoMission:
         if raw_hz < 10.0:
             errors.append(f"px4_pos_bridge 控制流异常: /mavros/setpoint_raw/local={raw_hz:.1f}Hz (<10Hz)")
 
+        ego_goal_z = rospy.get_param("/ego_planner_node/fsm/manual_goal_height", None)
+        if ego_goal_z is not None and abs(float(ego_goal_z) - self.height) > 0.15:
+            errors.append(
+                f"起飞高度(--height {self.height:.2f}m)与EGO巡航高度(goal_height={float(ego_goal_z):.2f}m)不一致"
+            )
+
         bat_str = f"{self.bat_v:.2f}V ({self.bat_pct:.0f}%)" if (self.bat_v and self.bat_pct is not None) else str(self.bat_v)
         ekf_str = f"{err*100:.1f}cm" if err is not None else "N/A"
         yaw_str = f"{yaw_err_deg:.1f}°" if yaw_err_deg is not None else "N/A"
