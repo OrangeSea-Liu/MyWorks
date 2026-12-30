@@ -76,7 +76,7 @@ class CorridorDebrisDetector:
 
         self.confirm_frames = int(rospy.get_param("~confirm_frames", 6))
         self.max_static_speed = float(rospy.get_param("~max_static_speed", 0.25))
-        self.max_static_disp = float(rospy.get_param("~max_static_disp", 0.22))
+        self.max_static_disp = float(rospy.get_param("~max_static_disp", 0.35))
         self.max_turn_yaw_rate = math.radians(float(rospy.get_param("~max_turn_yaw_rate_deg", 20.0)))
         self.track_rad = float(rospy.get_param("~track_match_radius", 0.50))
         self.track_expire = float(rospy.get_param("~track_expire_sec", 2.5))
@@ -814,8 +814,9 @@ class CorridorDebrisDetector:
                 self.tracks.append(tr)
 
             # Static-vs-dynamic motion check in world XY (handles both interior and ROI x-clipped objects).
-            # Moving people / carts / forklifts (any height) are latched as dynamic and never reported as debris.
-            if (self.max_static_speed > 0.0 or self.max_static_disp > 0.0) and not tr["is_dynamic"]:
+            # Moving people / carts / forklifts are flagged dynamic; if an object stays stationary for >=1.5s
+            # (e.g. box placed down or large static cluster whose bbox center jittered), it unlatches cleanly.
+            if self.max_static_speed > 0.0 or self.max_static_disp > 0.0:
                 cl_xmin = cl.get("x_min", clx)
                 cl_xmax = cl.get("x_max", clx)
                 near_clip = cl_xmin <= self.x_min + 0.06
@@ -832,7 +833,7 @@ class CorridorDebrisDetector:
                     if (
                         self.max_static_speed > 0.0
                         and dt_h >= 0.45
-                        and disp >= 0.15
+                        and disp >= 0.18
                         and (disp / dt_h) > self.max_static_speed
                     ):
                         return True
@@ -840,8 +841,14 @@ class CorridorDebrisDetector:
 
                 if not near_clip and not far_clip:
                     tr["pos_hist"].append((now, float(wx), float(wy)))
-                    if _check_hist(tr["pos_hist"], float(wx), float(wy)):
-                        tr["is_dynamic"] = True
+                    if not tr["is_dynamic"]:
+                        if _check_hist(tr["pos_hist"], float(wx), float(wy)):
+                            tr["is_dynamic"] = True
+                    elif len(tr["pos_hist"]) >= 12 and (now - tr["pos_hist"][0][0]) >= 1.5:
+                        xs_h = [p_h[1] for p_h in tr["pos_hist"]]
+                        ys_h = [p_h[2] for p_h in tr["pos_hist"]]
+                        if max(max(xs_h) - min(xs_h), max(ys_h) - min(ys_h)) <= 0.15:
+                            tr["is_dynamic"] = False
                 elif near_clip ^ far_clip:
                     # Track the UNCLIPPED edge in world XY so moving people grazing x_min/x_max are still caught
                     ex_loc = cl_xmax if near_clip else cl_xmin
@@ -851,7 +858,7 @@ class CorridorDebrisDetector:
                     if tr["edge_hist"] and tr["edge_hist"][-1][3] != mode:
                         tr["edge_hist"].clear()
                     tr["edge_hist"].append((now, ewx, ewy, mode))
-                    if len(tr["edge_hist"]) >= 4:
+                    if not tr["is_dynamic"] and len(tr["edge_hist"]) >= 4:
                         t0_h, x0_h, y0_h, _ = tr["edge_hist"][0]
                         dt_h = now - t0_h
                         disp = math.hypot(ewx - x0_h, ewy - y0_h)
@@ -860,7 +867,7 @@ class CorridorDebrisDetector:
                         elif (
                             self.max_static_speed > 0.0
                             and dt_h >= 0.45
-                            and disp >= 0.15
+                            and disp >= 0.18
                             and (disp / dt_h) > self.max_static_speed
                         ):
                             tr["is_dynamic"] = True
