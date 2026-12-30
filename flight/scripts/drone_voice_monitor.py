@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Lightweight 6S battery voice alert daemon for Orange Pi 5 Plus (ES8388).
+"""Lightweight drone health & battery voice monitor daemon for Orange Pi 5 Plus (ES8388).
 
 Features:
-  - Offline Chinese voice + beep alerts at 75%, 50%, and 25% (flight/audio/battery_*.wav).
+  - Offline Chinese voice alerts (flight/audio/*.wav):
+      * 6S battery remaining thresholds: 75%, 50%, 25% (repeat every 30s below 25%).
+      * Hardware link checks: FCU connected/disconnected, Mid-360 LiDAR connected/disconnected.
+      * Localization checks: /body_odometry ready/lost (no false alarm when ROS stops).
+      * Flight status transitions: armed/disarmed, OFFBOARD/POSCTL/ALTCTL/MANUAL mode switches.
+      * System checks: SoC overheat (>= 80 C) and low disk space (< 5 GB).
   - Dual-mode zero-conflict telemetry:
-      * Reads MAVLink v2 SYS_STATUS directly from /dev/ttyS6 @ 921600 (read-only) when MAVROS is not running.
-      * Automatically closes /dev/ttyS6 the instant mavros_node starts and switches to ROS /mavros/battery.
+      * Reads MAVLink v2 HEARTBEAT/SYS_STATUS directly from /dev/ttyS6 @ 921600 (read-only) when MAVROS is not running.
+      * Automatically closes /dev/ttyS6 the instant mavros_node starts and switches to ROS /mavros/*.
   - Smoothing + 3s hold confirmation prevents false alarms from brief throttle voltage sag.
   - Auto-applies ES8388 Speaker + left-only Output 2 gain before every playback.
 
 Usage:
   Daemon (systemd / standalone):
-    python3 flight/scripts/battery_voice_alert.py
-  Preview all 3 voice alerts:
-    python3 flight/scripts/battery_voice_alert.py --test
+    python3 flight/scripts/drone_voice_monitor.py
+  Preview all voice alerts:
+    python3 flight/scripts/drone_voice_monitor.py --test
 """
 import argparse
 import collections
@@ -52,7 +57,7 @@ BAUD_MAP = {
 
 def log(msg):
     ts = time.strftime("%H:%M:%S")
-    print(f"[{ts}] [battery_alert] {msg}", flush=True)
+    print(f"[{ts}] [voice_monitor] {msg}", flush=True)
 
 
 def wav_path_for(thr):
@@ -506,7 +511,7 @@ def run_daemon(serial_dev, serial_baud, spk_vol):
             rospy.get_master().getSystemState()
             ros_alive = True
             if not ros_inited:
-                rospy.init_node("battery_voice_alert", anonymous=True, disable_signals=True)
+                rospy.init_node("drone_voice_monitor", anonymous=True, disable_signals=True)
                 ros_inited = True
 
             if ros_sub_odom is None:
@@ -651,7 +656,7 @@ def run_self_test(spk_vol):
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Lightweight 6S battery voice alert daemon")
+    ap = argparse.ArgumentParser(description="Lightweight drone health & battery voice monitor daemon")
     ap.add_argument("--test", action="store_true", help="Play 75%, 50%, 25% voice alerts once and exit")
     ap.add_argument("--serial", default=DEFAULT_SERIAL_DEV, help="FCU serial port (default: /dev/ttyS6)")
     ap.add_argument("--baud", type=int, default=DEFAULT_SERIAL_BAUD, help="FCU baud rate (default: 921600)")
