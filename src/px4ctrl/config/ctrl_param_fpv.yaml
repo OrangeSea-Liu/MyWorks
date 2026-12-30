@@ -65,4 +65,4 @@ msg_timeout:
     rc:   0.5
     cmd:  0.5
     imu:  0.5
-    bat:  0.5
+    bat:  3.0
