@@ -26,13 +26,14 @@ print_help() {
 模式:
   demo          桌面/地面看图演示 (rviz=true, goal_height=0.5, obstacles_inflation=0.30, 无飞控/毫米波)
   demo-remote   同 demo 但本机不开 RViz，自动打印地面站电脑直连 RViz 命令
-  fly           实飞保底模式 (PX4 位置环 px4_pos + 高度限幅 + 超时悬停 + 毫米波雷达, rviz=false)
-  fly-px4ctrl   实飞 px4ctrl 姿态控制模式 (ctrl_mode=px4ctrl + 毫米波雷达, rviz=false)
+  fly           实飞保底模式 (PX4 位置环 px4_pos + 高度限幅 + 超时悬停, 默认关毫米波/ToF, rviz=false)
+  fly-px4ctrl   实飞 px4ctrl 姿态控制模式 (ctrl_mode=px4ctrl, 默认关毫米波/ToF, rviz=false)
 
 示例:
   ./flight/run_flight.sh demo
   ./flight/run_flight.sh demo-remote
-  ./flight/run_flight.sh fly radar_en:=false
+  ./flight/run_flight.sh fly
+  ./flight/run_flight.sh fly radar_en:=true   # 需要毫米波雷达融合时手动开启
 EOF
 }
 
@@ -109,7 +110,7 @@ case "$MODE" in
       "rviz:=false"
       "start_px4:=true"
       "ctrl_mode:=px4_pos"
-      "radar_en:=true"
+      "radar_en:=false"
       "goal_height:=1.0"
       "obstacles_inflation:=0.48"
     )
@@ -119,7 +120,7 @@ case "$MODE" in
       "rviz:=false"
       "start_px4:=true"
       "ctrl_mode:=px4ctrl"
-      "radar_en:=true"
+      "radar_en:=false"
       "goal_height:=1.0"
       "obstacles_inflation:=0.48"
     )
