@@ -43,7 +43,7 @@ class CorridorDebrisDetector:
         self.gnd_pct = float(rospy.get_param("~ground_percentile", 5.0))
         self.use_parallel_wall_crop = bool(rospy.get_param("~use_parallel_wall_crop", False))
         self.inspect_half_w = float(rospy.get_param("~inspect_half_width", 2.50))
-        self.wall_z_min = float(rospy.get_param("~wall_z_min_above_ground", 1.25))
+        self.wall_z_min = float(rospy.get_param("~wall_z_min_above_ground", 1.55))
         self.wall_z_max = float(rospy.get_param("~wall_z_max_above_ground", 2.20))
         self.wall_min_span = float(rospy.get_param("~wall_min_span", 0.0))
         self.wall_bin = float(rospy.get_param("~wall_hist_bin_size", 0.03))
@@ -54,7 +54,7 @@ class CorridorDebrisDetector:
         self.wall_margin = float(rospy.get_param("~wall_margin", 0.10))
         self.wall_mem_sec = float(rospy.get_param("~wall_memory_sec", 2.5))
         self.z_min = float(rospy.get_param("~z_min_above_ground", 0.08))
-        self.z_max = float(rospy.get_param("~z_max_above_ground", 1.20))
+        self.z_max = float(rospy.get_param("~z_max_above_ground", 1.50))
 
         self.voxel_size = max(0.02, float(rospy.get_param("~voxel_size", 0.05)))
         self.cluster_rad = max(1, min(3, int(rospy.get_param("~cluster_voxel_radius", 2))))
@@ -97,7 +97,7 @@ class CorridorDebrisDetector:
             rospy.get_param("~audio_pulse_sink", "alsa_output.platform-es8388-sound.stereo-fallback")
         )
         self.audio_alsa_dev = str(rospy.get_param("~audio_alsa_device", "plughw:rockchipes8388,0"))
-        self.audio_spk_vol = int(rospy.get_param("~audio_speaker_volume", 17))
+        self.audio_spk_vol = int(rospy.get_param("~audio_speaker_volume", 20))
         self.last_audio_wall_t = 0.0
         self.audio_proc = None
         self.alerted_spots = []  # list of [pos_w, last_alert_wall_t] for per-debris cooldown

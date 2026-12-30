@@ -19,9 +19,9 @@ ground_center_half_width: 0.40   # 估地面时取机头前方中轴带宽半宽
 ground_percentile: 5.0           # 地面高度取低分位 (%)
 use_parallel_wall_crop: false    # false=自适应过道/3×3仓库任意航向模式（推荐）；true=窄直走廊1D平行墙裁剪
 inspect_half_width: 2.50         # 自适应横向巡检最大半宽上限 (m)（窄走廊/3m仓库/弧形隧道均自动贴墙截断，避开宽洞口路缘石）
-wall_z_min_above_ground: 1.25    # 高结构层下界（约 2m 高大型设备/墙体上半部，高于 1.2m 地面杂物）
+wall_z_min_above_ground: 1.55    # 高结构层下界（约 2m 高大型设备/墙体上半部，高于 1.5m 地面杂物）
 wall_z_max_above_ground: 2.20    # 高结构层上界
-wall_min_span: 0.0               # 高结构最小水平跨度 (m)：默认 0.0（所有 >1.25m 高体均扣除，防止静止站立的行人被误报为杂物；仅无人仓库需检高杂物时设为 0.90）
+wall_min_span: 0.0               # 高结构最小水平跨度 (m)：默认 0.0（所有 >1.55m 高体均扣除，防止静止站立的行人被误报为杂物；仅无人仓库需检高杂物时设为 0.90）
 wall_hist_bin_size: 0.03         # 平行墙模式直方图分辨率 (m)
 wall_search_min_y: 0.45          # 平行墙模式左右墙最小距离 (m)
 wall_search_max_y: 4.00          # 平行墙模式左右墙最大距离 (m)
@@ -31,7 +31,7 @@ wall_fallback_half_width: 1.50   # 平行墙模式回退半宽 (m)
 wall_margin: 0.10                # 距左/右墙内缩余量 (m)，切掉墙面/踢脚线/门把手
 wall_memory_sec: 2.5             # 高墙 2D 掩膜世界系记忆时长 (s)，防近处仰角盲区漏扣墙体
 z_min_above_ground: 0.08         # 距地面起检高度 (m)，切掉地面瓷砖
-z_max_above_ground: 1.20         # 距地面上限高度 (m)，切掉门框上沿/壁挂物/天花板
+z_max_above_ground: 1.50         # 距地面上限高度 (m)，切掉门框上沿/壁挂物/天花板
 
 # 体素连通聚类与杂物尺寸门槛（屏蔽小碎点与噪点）
 voxel_size: 0.05                 # 3D 体素网格分辨率 (m)
@@ -57,4 +57,4 @@ audio_new_cooldown_sec: 0.5      # 发现新杂物时的最小间隔 (s)（当�
 alert_same_radius: 0.80          # 世界坐标半径内视为同一个杂物 (m)
 audio_pulse_sink: "alsa_output.platform-es8388-sound.stereo-fallback"
 audio_alsa_device: "plughw:rockchipes8388,0"
-audio_speaker_volume: 17         # ES8388 Output 2 左声道音量 (0~33，右声道自动置 0 防差分抵消)
+audio_speaker_volume: 20         # ES8388 Output 2 左声道音量 (0~33，右声道自动置 0 防差分抵消)
