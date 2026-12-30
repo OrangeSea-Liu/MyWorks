@@ -45,7 +45,8 @@ class Px4PosBridge:
         self.max_vel_xy = rospy.get_param("~max_vel_xy", 2.0)
         self.max_vel_z = rospy.get_param("~max_vel_z", 1.0)
         self.max_acc = rospy.get_param("~max_acc", 3.0)
-        self.use_acc_ff = rospy.get_param("~use_acc_ff", True)
+        self.max_pos_jump = rospy.get_param("~max_pos_jump", 0.80)
+        self.use_acc_ff = rospy.get_param("~use_acc_ff", False)
 
         self.fcu_state = State()
         self.has_fcu_pose = False
@@ -61,6 +62,8 @@ class Px4PosBridge:
         self.last_cmd_stamp = rospy.Time(0)
         self.last_mission_pose = None  # (x, y, z, yaw) from /mission/takeoff_target
         self.last_mission_stamp = rospy.Time(0)
+        self.was_offboard = False
+        self.blocked_traj_id = None
         self.mode_tag = "INIT"
 
         self.pub_raw = rospy.Publisher(
@@ -210,6 +213,9 @@ class Px4PosBridge:
             in_offboard = self.fcu_state.mode == "OFFBOARD"
 
             if not in_offboard:
+                self.was_offboard = False
+                if self.last_cmd is not None:
+                    self.blocked_traj_id = self.last_cmd.trajectory_id
                 if cur is not None:
                     self.hover_pose = cur
                     self._set_mode_tag("STANDBY", f"fcu_mode={self.fcu_state.mode or 'UNKNOWN'}")
@@ -218,6 +224,16 @@ class Px4PosBridge:
                     rospy.logwarn_throttle(5.0, "[px4_pos_bridge] waiting for FCU pose or /body_odometry...")
                 rate.sleep()
                 continue
+
+            # Rising edge into OFFBOARD: latch any pre-existing traj_id so stale trajectories are never chased
+            if not self.was_offboard:
+                self.was_offboard = True
+                if self.last_cmd is not None:
+                    self.blocked_traj_id = self.last_cmd.trajectory_id
+                    rospy.logwarn(
+                        "[px4_pos_bridge] Entered OFFBOARD: ignoring pre-existing traj_id=%d until a NEW goal is sent.",
+                        self.blocked_traj_id,
+                    )
 
             # In OFFBOARD
             if cur is None and self.hover_pose is None:
@@ -232,8 +248,14 @@ class Px4PosBridge:
                 self.last_mission_pose is not None
                 and (now - self.last_mission_stamp).to_sec() <= self.cmd_timeout
             )
+            cmd_is_blocked = (
+                self.last_cmd is not None
+                and self.blocked_traj_id is not None
+                and self.last_cmd.trajectory_id == self.blocked_traj_id
+            )
             cmd_fresh = (
                 self.last_cmd is not None
+                and not cmd_is_blocked
                 and (now - self.last_cmd_stamp).to_sec() <= self.cmd_timeout
             )
 
@@ -242,12 +264,35 @@ class Px4PosBridge:
                 self._set_mode_tag("MISSION_TAKEOFF_HOLD")
                 self.pub_raw.publish(self._build_hover_msg(now, self.last_mission_pose))
             elif cmd_fresh:
-                msg, clamped_pose = self._build_track_msg(now, self.last_cmd)
-                self.hover_pose = clamped_pose
-                self._set_mode_tag("TRACKING_EGO")
-                self.pub_raw.publish(msg)
+                # Position jump guard: reject any command > max_pos_jump from current drone pose
+                ref = cur if cur is not None else self.hover_pose
+                jump = math.sqrt(
+                    (self.last_cmd.position.x - ref[0]) ** 2
+                    + (self.last_cmd.position.y - ref[1]) ** 2
+                    + (clamp(self.last_cmd.position.z, self.min_height, self.max_height) - ref[2]) ** 2
+                )
+                if jump > self.max_pos_jump:
+                    self.blocked_traj_id = self.last_cmd.trajectory_id
+                    rospy.logerr(
+                        "[px4_pos_bridge] BLOCKED position jump %.2fm > %.2fm (traj_id=%d)! Holding hover.",
+                        jump,
+                        self.max_pos_jump,
+                        self.blocked_traj_id,
+                    )
+                    self._set_mode_tag("HOVER_HOLD", f"blocked jump {jump:.2f}m")
+                    self.pub_raw.publish(self._build_hover_msg(now, self.hover_pose))
+                else:
+                    msg, clamped_pose = self._build_track_msg(now, self.last_cmd)
+                    self.hover_pose = clamped_pose
+                    self._set_mode_tag("TRACKING_EGO")
+                    self.pub_raw.publish(msg)
             else:
-                reason = "no /position_cmd yet" if self.last_cmd is None else f"/position_cmd timeout > {self.cmd_timeout:.2f}s"
+                if cmd_is_blocked:
+                    reason = f"ignored stale/blocked traj_id={self.blocked_traj_id}"
+                elif self.last_cmd is None:
+                    reason = "no /position_cmd yet"
+                else:
+                    reason = f"/position_cmd timeout > {self.cmd_timeout:.2f}s"
                 self._set_mode_tag("HOVER_HOLD", reason)
                 self.pub_raw.publish(self._build_hover_msg(now, self.hover_pose))
 

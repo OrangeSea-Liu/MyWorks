@@ -87,9 +87,13 @@ def make_pose(x, y, z, yaw, frame_id="planning_map"):
     return msg
 
 
+def wrap_angle_rad(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+
 class AutoMission:
     def __init__(self, waypoints, height=1.0, min_voltage=21.6, takeoff_speed=0.40,
-                 arrive_radius=0.35, settle_sec=0.8, max_ekf_err=0.25):
+                 arrive_radius=0.35, settle_sec=0.8, max_ekf_err=0.25, max_ekf_yaw_deg=10.0):
         self.waypoints = waypoints
         self.height = height
         self.min_voltage = min_voltage
@@ -97,6 +101,7 @@ class AutoMission:
         self.arrive_radius = arrive_radius
         self.settle_sec = settle_sec
         self.max_ekf_err = max_ekf_err
+        self.max_ekf_yaw_deg = max_ekf_yaw_deg
 
         self.state = State()
         self.bat_v = None
@@ -161,10 +166,14 @@ class AutoMission:
             errors.append("飞控局部位置 /mavros/local_position/pose 无输出或超时")
         if self.odom_pose is not None and self.fcu_pose is not None:
             err = math.sqrt(sum((self.odom_pose[i] - self.fcu_pose[i]) ** 2 for i in range(3)))
+            yaw_err_deg = abs(math.degrees(wrap_angle_rad(self.odom_pose[3] - self.fcu_pose[3])))
             if err > self.max_ekf_err:
-                errors.append(f"EKF2 与激光定位偏差过大: {err:.2f}m > {self.max_ekf_err:.2f}m")
+                errors.append(f"EKF2 与激光定位位置偏差过大: {err:.2f}m > {self.max_ekf_err:.2f}m")
+            if yaw_err_deg > self.max_ekf_yaw_deg:
+                errors.append(f"EKF2 与激光定位偏航偏差过大: {yaw_err_deg:.1f}° > {self.max_ekf_yaw_deg:.1f}°")
         else:
             err = None
+            yaw_err_deg = None
 
         raw_hz = (self.raw_count - raw0) / max(0.1, wait_sec)
         if raw_hz < 10.0:
@@ -172,9 +181,10 @@ class AutoMission:
 
         bat_str = f"{self.bat_v:.2f}V ({self.bat_pct:.0f}%)" if (self.bat_v and self.bat_pct is not None) else str(self.bat_v)
         ekf_str = f"{err*100:.1f}cm" if err is not None else "N/A"
+        yaw_str = f"{yaw_err_deg:.1f}°" if yaw_err_deg is not None else "N/A"
         self.log(
             f"自检汇总: FCU={self.state.connected} mode={self.state.mode} armed={self.state.armed} | "
-            f"电池={bat_str} | EKF偏差={ekf_str} | 控制流={raw_hz:.1f}Hz"
+            f"电池={bat_str} | EKF位置差={ekf_str} | 偏航差={yaw_str} | 控制流={raw_hz:.1f}Hz"
         )
         if errors:
             for e in errors:
