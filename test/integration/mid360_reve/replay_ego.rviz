@@ -61,15 +61,15 @@ Visualization Manager:
       Show Axes: true
       Show Names: true
       Tree:
-        camera_init:
-          mid360_imu:
-            mid360_lidar:
-              {}
-            mmwave_radar:
-              {}
-          planning_map:
-            base_link:
-              {}
+        planning_map:
+          base_link:
+            {}
+          camera_init:
+            mid360_imu:
+              mid360_lidar:
+                {}
+              mmwave_radar:
+                {}
       Update Interval: 0
       Value: true
     - Alpha: 0.44999998807907104
@@ -140,7 +140,7 @@ Visualization Manager:
       Color: 255; 120; 80
       Color Transformer: AxisColor
       Decay Time: 0
-      Enabled: true
+      Enabled: false
       Invert Rainbow: true
       Max Color: 255; 255; 255
       Min Color: 0; 0; 0
@@ -155,7 +155,7 @@ Visualization Manager:
       Unreliable: false
       Use Fixed Frame: true
       Use rainbow: true
-      Value: true
+      Value: false
     - Alpha: 1
       Buffer Length: 1
       Class: rviz/Path
@@ -220,7 +220,7 @@ Visualization Manager:
       Marker Topic: /ego_planner_node/goal_point
       Name: EGO Goal Point
       Namespaces:
-        {}
+        "": true
       Queue Size: 10
       Value: true
     - Class: rviz/Marker
@@ -236,7 +236,7 @@ Visualization Manager:
       Marker Topic: /ego_planner_node/a_star_list
       Name: EGO A-Star Path
       Namespaces:
-        {}
+        "": true
       Queue Size: 10
       Value: true
     - Class: rviz/Marker
@@ -244,7 +244,7 @@ Visualization Manager:
       Marker Topic: /ego_planner_node/init_list
       Name: EGO Init Traj
       Namespaces:
-        {}
+        "": true
       Queue Size: 10
       Value: true
   Enabled: true
@@ -267,7 +267,7 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz/Orbit
-      Distance: 14.504297256469727
+      Distance: 12.835386276245117
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
         Stereo Focal Distance: 1
@@ -275,17 +275,17 @@ Visualization Manager:
         Value: false
       Field of View: 0.7853981852531433
       Focal Point:
-        X: 2.143007755279541
-        Y: 2.163688898086548
-        Z: 0.2582619786262512
+        X: -1.3483877182006836
+        Y: 1.0461273193359375
+        Z: 0.2607526183128357
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.05000000074505806
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Pitch: 1.1599998474121094
+      Pitch: 0.7347962856292725
       Target Frame: <Fixed Frame>
-      Yaw: 3.1368138790130615
+      Yaw: 0.43862879276275635
     Saved: ~
 Window Geometry:
   Displays:

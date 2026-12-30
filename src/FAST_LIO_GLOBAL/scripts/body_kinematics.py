@@ -122,10 +122,20 @@ class BodyKinematicsNode:
         cloud.header.frame_id = "planning_map"
         cloud.header.stamp = msg.header.stamp
         cloud.height, cloud.width = msg.height, msg.width
-        cloud.fields = [PointField(name, i * 4, PointField.FLOAT32, 1) for i, name in enumerate("xyz")]
-        cloud.point_step, cloud.row_step = 12, msg.width * 12
         cloud.is_dense = msg.is_dense
-        cloud.data = points.astype("<f4").tobytes()
+        if "intensity" in fields and fields["intensity"].datatype in types:
+            inten = np.ndarray((msg.height, msg.width), dtype=endian + types[fields["intensity"].datatype],
+                               buffer=msg.data, offset=fields["intensity"].offset,
+                               strides=(msg.row_step, msg.point_step))
+            xyzi = np.concatenate((points, inten[..., None]), axis=-1)
+            cloud.fields = [PointField(name, i * 4, PointField.FLOAT32, 1)
+                            for i, name in enumerate(("x", "y", "z", "intensity"))]
+            cloud.point_step, cloud.row_step = 16, msg.width * 16
+            cloud.data = xyzi.astype("<f4").tobytes()
+        else:
+            cloud.fields = [PointField(name, i * 4, PointField.FLOAT32, 1) for i, name in enumerate("xyz")]
+            cloud.point_step, cloud.row_step = 12, msg.width * 12
+            cloud.data = points.astype("<f4").tobytes()
         self.cloud_pub.publish(cloud)
 
     def convert(self, msg):
