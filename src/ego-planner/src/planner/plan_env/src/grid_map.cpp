@@ -610,7 +610,7 @@ void GridMap::clearAndInflateLocalMap()
   // inflate occupied voxels to compensate robot size
 
   int inf_step = ceil(mp_.obstacles_inflation_ / mp_.resolution_);
-  int inf_step_z = std::min(inf_step, 1);
+  int inf_step_z = std::min(inf_step, 2);  // ±0.20m vertical clearance (covers 16cm top LiDAR + 10cm bottom gear)
   Eigen::Vector3i inf_pt;
 
   // clear outdated data

@@ -22,7 +22,7 @@
   <arg name="goal_height" default="1.0"/>
   <arg name="ground_height" default="-0.5"/>
   <arg name="obstacles_inflation" default="0.48"/>
-  <arg name="fading_time" default="4.0"/>
+  <arg name="fading_time" default="10.0"/>
   <arg name="map_size_x" default="40.0"/>
   <arg name="map_size_y" default="40.0"/>
   <arg name="map_size_z" default="4.0"/>
@@ -60,6 +60,7 @@
   <param name="/ego_planner_node/grid_map/p_hit" type="double" value="0.81"/>
   <param name="/ego_planner_node/grid_map/max_ray_length" type="double" value="7.5"/>
   <param name="/ego_planner_node/fsm/thresh_replan" type="double" value="1.0"/>
+  <param name="/ego_planner_node/fsm/thresh_no_replan" type="double" value="1.0"/>
 
   <!-- 3A. MAVROS + PX4 内置位置环保底桥接（默认推荐：免调悬停油门 + 高度限幅 + 超时自动悬停） -->
   <group if="$(eval arg('start_px4') and arg('ctrl_mode') == 'px4_pos')">
