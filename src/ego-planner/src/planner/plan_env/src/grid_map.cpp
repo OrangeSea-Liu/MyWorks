@@ -38,6 +38,7 @@ void GridMap::initMap(ros::NodeHandle &nh)
   node_.param("grid_map/p_occ", mp_.p_occ_, 0.80);
   node_.param("grid_map/min_ray_length", mp_.min_ray_length_, -0.1);
   node_.param("grid_map/max_ray_length", mp_.max_ray_length_, -0.1);
+  node_.param("grid_map/fading_time", mp_.fading_time_, -1.0);
 
   node_.param("grid_map/visualization_truncate_height", mp_.visualization_truncate_height_, 999.0);
   node_.param("grid_map/virtual_ceil_height", mp_.virtual_ceil_height_, -0.1);
@@ -129,6 +130,8 @@ void GridMap::initMap(ros::NodeHandle &nh)
 
   occ_timer_ = node_.createTimer(ros::Duration(0.05), &GridMap::updateOccupancyCallback, this);
   vis_timer_ = node_.createTimer(ros::Duration(0.05), &GridMap::visCallback, this);
+  if (mp_.fading_time_ > 0.0)
+    fading_timer_ = node_.createTimer(ros::Duration(0.5), &GridMap::fadingCallback, this);
 
   map_pub_ = node_.advertise<sensor_msgs::PointCloud2>("/grid_map/occupancy", 10);
   map_inf_pub_ = node_.advertise<sensor_msgs::PointCloud2>("/grid_map/occupancy_inflate", 10);
@@ -607,9 +610,7 @@ void GridMap::clearAndInflateLocalMap()
   // inflate occupied voxels to compensate robot size
 
   int inf_step = ceil(mp_.obstacles_inflation_ / mp_.resolution_);
-  // int inf_step_z = 1;
-  vector<Eigen::Vector3i> inf_pts(pow(2 * inf_step + 1, 3));
-  // inf_pts.resize(4 * inf_step + 3);
+  int inf_step_z = std::min(inf_step, 1);
   Eigen::Vector3i inf_pt;
 
   // clear outdated data
@@ -620,7 +621,7 @@ void GridMap::clearAndInflateLocalMap()
         md_.occupancy_buffer_inflate_[toAddress(x, y, z)] = 0;
       }
 
-  // inflate obstacles
+  // inflate obstacles (horizontal: ±inf_step, vertical: ±inf_step_z to match quadrotor shape)
   for (int x = md_.local_bound_min_(0); x <= md_.local_bound_max_(0); ++x)
     for (int y = md_.local_bound_min_(1); y <= md_.local_bound_max_(1); ++y)
       for (int z = md_.local_bound_min_(2); z <= md_.local_bound_max_(2); ++z)
@@ -628,18 +629,17 @@ void GridMap::clearAndInflateLocalMap()
 
         if (md_.occupancy_buffer_[toAddress(x, y, z)] > mp_.min_occupancy_log_)
         {
-          inflatePoint(Eigen::Vector3i(x, y, z), inf_step, inf_pts);
-
-          for (int k = 0; k < (int)inf_pts.size(); ++k)
-          {
-            inf_pt = inf_pts[k];
-            int idx_inf = toAddress(inf_pt);
-            if (!isInMap(inf_pt))
-            {
-              continue;
-            }
-            md_.occupancy_buffer_inflate_[idx_inf] = 1;
-          }
+          for (int dx = -inf_step; dx <= inf_step; ++dx)
+            for (int dy = -inf_step; dy <= inf_step; ++dy)
+              for (int dz = -inf_step_z; dz <= inf_step_z; ++dz)
+              {
+                inf_pt = Eigen::Vector3i(x + dx, y + dy, z + dz);
+                if (!isInMap(inf_pt))
+                {
+                  continue;
+                }
+                md_.occupancy_buffer_inflate_[toAddress(inf_pt)] = 1;
+              }
         }
       }
 
@@ -661,6 +661,33 @@ void GridMap::visCallback(const ros::TimerEvent & /*event*/)
 
   publishMap();
   publishMapInflate(true);
+}
+
+void GridMap::fadingCallback(const ros::TimerEvent & /*event*/)
+{
+  if (!md_.has_odom_ || !md_.has_cloud_ || mp_.fading_time_ <= 0.0)
+    return;
+
+  const double reduce = (mp_.clamp_max_log_ - mp_.min_occupancy_log_) / (mp_.fading_time_ * 2.0) + 0.001;
+  bool need_reinflate = false;
+
+  for (int x = md_.local_bound_min_(0); x <= md_.local_bound_max_(0); ++x)
+    for (int y = md_.local_bound_min_(1); y <= md_.local_bound_max_(1); ++y)
+      for (int z = md_.local_bound_min_(2); z <= md_.local_bound_max_(2); ++z)
+      {
+        int idx = toAddress(x, y, z);
+        double &val = md_.occupancy_buffer_[idx];
+        if (val > mp_.clamp_min_log_)
+        {
+          bool was_occ = val > mp_.min_occupancy_log_;
+          val = std::max(val - reduce, mp_.clamp_min_log_);
+          if (was_occ && val <= mp_.min_occupancy_log_)
+            need_reinflate = true;
+        }
+      }
+
+  if (need_reinflate)
+    clearAndInflateLocalMap();
 }
 
 void GridMap::updateOccupancyCallback(const ros::TimerEvent & /*event*/)

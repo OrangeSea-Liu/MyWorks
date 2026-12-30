@@ -71,6 +71,7 @@ struct MappingParameters {
   double prob_hit_log_, prob_miss_log_, clamp_min_log_, clamp_max_log_,
       min_occupancy_log_;                   // logit of occupancy probability
   double min_ray_length_, max_ray_length_;  // range of doing raycasting
+  double fading_time_;                      // obstacle fading time in seconds (<=0 disables)
 
   /* local map update and clear */
   int local_map_margin_;
@@ -196,6 +197,7 @@ private:
   // update occupancy by raycasting
   void updateOccupancyCallback(const ros::TimerEvent& /*event*/);
   void visCallback(const ros::TimerEvent& /*event*/);
+  void fadingCallback(const ros::TimerEvent& /*event*/);
 
   // main update process
   void projectDepthImage();
@@ -227,7 +229,7 @@ private:
   ros::Subscriber indep_cloud_sub_, indep_odom_sub_;
   ros::Publisher map_pub_, map_inf_pub_;
   ros::Publisher unknown_pub_;
-  ros::Timer occ_timer_, vis_timer_;
+  ros::Timer occ_timer_, vis_timer_, fading_timer_;
 
   //
   uniform_real_distribution<double> rand_noise_;
