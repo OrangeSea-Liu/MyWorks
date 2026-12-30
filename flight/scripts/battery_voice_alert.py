@@ -34,9 +34,11 @@ AUDIO_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "audio"))
 
 DEFAULT_SERIAL_DEV = "/dev/ttyS6"
 DEFAULT_SERIAL_BAUD = 921600
+DEFAULT_LIDAR_IP = "192.168.1.185"
+DEFAULT_LIDAR_IFACE = "enP4p65s0"
 DEFAULT_PULSE_SINK = "alsa_output.platform-es8388-sound.stereo-fallback"
 DEFAULT_ALSA_DEV = "plughw:rockchipes8388,0"
-DEFAULT_SPK_VOL = 17
+DEFAULT_SPK_VOL = 20
 THRESHOLDS = (75, 50, 25)
 
 BAUD_MAP = {
@@ -57,6 +59,13 @@ def wav_path_for(thr):
     return os.path.join(AUDIO_DIR, f"battery_{thr}.wav")
 
 
+def health_wav_path(name):
+    return os.path.join(AUDIO_DIR, f"{name}.wav")
+
+
+_PLAY_LOCK = threading.Lock()
+
+
 def play_wav(path, spk_vol=DEFAULT_SPK_VOL, pulse_sink=DEFAULT_PULSE_SINK,
              alsa_dev=DEFAULT_ALSA_DEV, blocking=False):
     if not os.path.isfile(path):
@@ -72,10 +81,16 @@ def play_wav(path, spk_vol=DEFAULT_SPK_VOL, pulse_sink=DEFAULT_PULSE_SINK,
         f'paplay --device="{pulse_sink}" "{path}" 2>/dev/null '
         f'|| aplay -q -D "{alsa_dev}" "{path}" 2>/dev/null'
     )
+
+    def _run():
+        with _PLAY_LOCK:
+            subprocess.run(["bash", "-c", cmd], env=env, check=False)
+            time.sleep(0.25)
+
     if blocking:
-        subprocess.run(["bash", "-c", cmd], env=env, check=False)
+        _run()
     else:
-        subprocess.Popen(["bash", "-c", cmd], env=env)
+        threading.Thread(target=_run, daemon=True).start()
 
 
 def is_mavros_running():
@@ -167,14 +182,220 @@ class BatteryStateMachine:
                         self.triggered[thr] = False
 
 
+def px4_custom_mode_to_name(custom_mode):
+    main_mode = (custom_mode >> 16) & 0xFF
+    sub_mode = (custom_mode >> 24) & 0xFF
+    if main_mode == 6:
+        return "OFFBOARD"
+    if main_mode == 3:
+        return "POSCTL"
+    if main_mode == 2:
+        return "ALTCTL"
+    if main_mode in (1, 5, 7):
+        return "MANUAL"
+    if main_mode == 4:
+        return {5: "AUTO.RTL", 6: "AUTO.LAND", 3: "AUTO.LOITER"}.get(sub_mode, "AUTO")
+    return ""
+
+
+def mode_name_to_wav(mode_str):
+    m = (mode_str or "").upper()
+    if m == "OFFBOARD":
+        return "mode_offboard"
+    if m == "POSCTL":
+        return "mode_posctl"
+    if m == "ALTCTL":
+        return "mode_altctl"
+    if m in ("MANUAL", "STABILIZED", "ACRO", "RATTITUDE"):
+        return "mode_manual"
+    return None
+
+
+def read_max_cpu_temp_c():
+    max_t = None
+    try:
+        for entry in os.scandir("/sys/class/thermal"):
+            if not entry.name.startswith("thermal_zone"):
+                continue
+            try:
+                with open(os.path.join(entry.path, "temp"), "r") as f:
+                    val = int(f.read().strip()) / 1000.0
+                if 0.0 < val < 130.0:
+                    max_t = val if max_t is None else max(max_t, val)
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        pass
+    return max_t
+
+
+def read_disk_free_gb(path="/"):
+    try:
+        st = os.statvfs(path)
+        return (st.f_bavail * st.f_frsize) / (1024.0 ** 3)
+    except OSError:
+        return None
+
+
+class HealthVoiceMonitor:
+    """Announces FCU/LiDAR connect-disconnect, odometry, arm/mode transitions, and CPU/disk alerts."""
+
+    def __init__(self, spk_vol=DEFAULT_SPK_VOL, odom_ready_frames=10,
+                 odom_lost_sec=2.5, odom_lost_repeat_sec=15.0,
+                 fcu_disconnect_sec=5.0, lidar_disconnect_sec=6.0,
+                 cpu_temp_hi_c=80.0, cpu_temp_lo_c=72.0, cpu_repeat_sec=60.0,
+                 disk_min_gb=5.0, disk_repeat_sec=300.0):
+        self.spk_vol = spk_vol
+        self.odom_ready_frames = odom_ready_frames
+        self.odom_lost_sec = odom_lost_sec
+        self.odom_lost_repeat_sec = odom_lost_repeat_sec
+        self.fcu_disconnect_sec = fcu_disconnect_sec
+        self.lidar_disconnect_sec = lidar_disconnect_sec
+        self.cpu_temp_hi_c = cpu_temp_hi_c
+        self.cpu_temp_lo_c = cpu_temp_lo_c
+        self.cpu_repeat_sec = cpu_repeat_sec
+        self.disk_min_gb = disk_min_gb
+        self.disk_repeat_sec = disk_repeat_sec
+
+        self.lock = threading.Lock()
+        self.fcu_connected = False
+        self.last_fcu_t = 0.0
+        self.last_armed = None
+        self.last_mode_wav = None
+
+        self.lidar_connected = False
+        self.last_lidar_t = 0.0
+
+        self.odom_count = 0
+        self.odom_ready = False
+        self.odom_lost = False
+        self.last_odom_t = 0.0
+        self.last_odom_lost_alert_t = 0.0
+
+        self.last_sys_check_t = 0.0
+        self.cpu_overheated = False
+        self.last_cpu_alert_t = 0.0
+        self.last_disk_alert_t = 0.0
+
+    def on_fcu_alive(self):
+        now = time.monotonic()
+        with self.lock:
+            self.last_fcu_t = now
+            if not self.fcu_connected:
+                self.fcu_connected = True
+                log("Health: FCU connected -> playing fcu_connected.wav")
+                play_wav(health_wav_path("fcu_connected"), spk_vol=self.spk_vol)
+
+    def on_fcu_status(self, armed, mode_str):
+        """Track arm/disarm and flight mode transitions (silent on initial observation)."""
+        self.on_fcu_alive()
+        mode_wav = mode_name_to_wav(mode_str)
+        with self.lock:
+            if self.last_armed is None:
+                self.last_armed = bool(armed)
+            elif bool(armed) != self.last_armed:
+                self.last_armed = bool(armed)
+                wav_name = "armed" if self.last_armed else "disarmed"
+                log(f"Health: FCU {'ARMED' if self.last_armed else 'DISARMED'} -> playing {wav_name}.wav")
+                play_wav(health_wav_path(wav_name), spk_vol=self.spk_vol)
+
+            if mode_wav is not None:
+                if self.last_mode_wav is None:
+                    self.last_mode_wav = mode_wav
+                elif mode_wav != self.last_mode_wav:
+                    self.last_mode_wav = mode_wav
+                    log(f"Health: Flight mode -> {mode_str} -> playing {mode_wav}.wav")
+                    play_wav(health_wav_path(mode_wav), spk_vol=self.spk_vol)
+
+    def on_lidar_alive(self):
+        now = time.monotonic()
+        with self.lock:
+            self.last_lidar_t = now
+            if not self.lidar_connected:
+                self.lidar_connected = True
+                log("Health: LiDAR connected -> playing lidar_connected.wav")
+                play_wav(health_wav_path("lidar_connected"), spk_vol=self.spk_vol)
+
+    def on_odom(self, x, y, z):
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            return
+        now = time.monotonic()
+        with self.lock:
+            self.last_odom_t = now
+            if self.odom_lost:
+                self.odom_lost = False
+                self.odom_count = self.odom_ready_frames
+                log("Health: Odometry recovered -> playing odom_ready.wav")
+                play_wav(health_wav_path("odom_ready"), spk_vol=self.spk_vol)
+                return
+            if not self.odom_ready:
+                self.odom_count += 1
+                if self.odom_count >= self.odom_ready_frames:
+                    self.odom_ready = True
+                    log("Health: Odometry ready -> playing odom_ready.wav")
+                    play_wav(health_wav_path("odom_ready"), spk_vol=self.spk_vol)
+
+    def on_ros_down(self):
+        """Silently reset odom state when user stops ROS (avoids false odom_lost alarm)."""
+        with self.lock:
+            if self.odom_ready or self.odom_count > 0:
+                self.odom_count = 0
+                self.odom_ready = False
+                self.odom_lost = False
+
+    def tick(self, ros_alive):
+        now = time.monotonic()
+        with self.lock:
+            if self.fcu_connected and (now - self.last_fcu_t) > self.fcu_disconnect_sec:
+                self.fcu_connected = False
+                log("Health: FCU disconnected -> playing fcu_disconnected.wav")
+                play_wav(health_wav_path("fcu_disconnected"), spk_vol=self.spk_vol)
+
+            if self.lidar_connected and (now - self.last_lidar_t) > self.lidar_disconnect_sec:
+                self.lidar_connected = False
+                log("Health: LiDAR disconnected -> playing lidar_disconnected.wav")
+                play_wav(health_wav_path("lidar_disconnected"), spk_vol=self.spk_vol)
+
+            if ros_alive and self.odom_ready and (now - self.last_odom_t) > self.odom_lost_sec:
+                if not self.odom_lost or (now - self.last_odom_lost_alert_t) >= self.odom_lost_repeat_sec:
+                    self.odom_lost = True
+                    self.last_odom_lost_alert_t = now
+                    log("Health: Odometry lost -> playing odom_lost.wav")
+                    play_wav(health_wav_path("odom_lost"), spk_vol=self.spk_vol)
+
+            if (now - self.last_sys_check_t) >= 10.0:
+                self.last_sys_check_t = now
+                temp_c = read_max_cpu_temp_c()
+                if temp_c is not None:
+                    if temp_c >= self.cpu_temp_hi_c:
+                        if not self.cpu_overheated or (now - self.last_cpu_alert_t) >= self.cpu_repeat_sec:
+                            self.cpu_overheated = True
+                            self.last_cpu_alert_t = now
+                            log(f"Health: CPU overheat ({temp_c:.1f} C) -> playing cpu_overheat.wav")
+                            play_wav(health_wav_path("cpu_overheat"), spk_vol=self.spk_vol)
+                    elif self.cpu_overheated and temp_c <= self.cpu_temp_lo_c:
+                        self.cpu_overheated = False
+
+                free_gb = read_disk_free_gb("/")
+                if free_gb is not None and free_gb < self.disk_min_gb:
+                    if self.last_disk_alert_t == 0.0 or (now - self.last_disk_alert_t) >= self.disk_repeat_sec:
+                        self.last_disk_alert_t = now
+                        log(f"Health: Low disk space ({free_gb:.1f} GB free) -> playing disk_low.wav")
+                        play_wav(health_wav_path("disk_low"), spk_vol=self.spk_vol)
+
+
 class MavlinkV2BatteryParser:
-    """Minimal zero-dependency parser for MAVLink v2 SYS_STATUS (msg_id=1)."""
+    """Minimal zero-dependency parser for MAVLink v2 HEARTBEAT (0) and SYS_STATUS (1)."""
 
     def __init__(self):
         self.buf = bytearray()
+        self.saw_heartbeat = False
+        self.last_hb_status = None  # (armed, mode_str)
 
     def feed(self, chunk):
         results = []
+        self.saw_heartbeat = False
+        self.last_hb_status = None
         self.buf.extend(chunk)
         # Keep buffer bounded
         if len(self.buf) > 4096:
@@ -195,7 +416,18 @@ class MavlinkV2BatteryParser:
             if i + total_len > n:
                 break
             msgid = self.buf[i + 7] | (self.buf[i + 8] << 8) | (self.buf[i + 9] << 16)
-            if msgid == 1 and plen >= 16:  # SYS_STATUS
+            if msgid == 0 and plen >= 7:  # HEARTBEAT
+                payload = self.buf[i + 10 : i + 10 + plen]
+                custom_mode = struct.unpack_from("<I", payload, 0)[0]
+                mtype = payload[4]
+                base_mode = payload[6]
+                # Ignore GCS heartbeats (mtype == 6)
+                if mtype != 6:
+                    self.saw_heartbeat = True
+                    armed = bool(base_mode & 0x80)
+                    self.last_hb_status = (armed, px4_custom_mode_to_name(custom_mode))
+            elif msgid == 1 and plen >= 16:  # SYS_STATUS
+                self.saw_heartbeat = True
                 payload = self.buf[i + 10 : i + 10 + plen]
                 # voltage_battery: uint16 mV at offset 14; battery_remaining: int8 % at offset 30
                 v_mv = struct.unpack_from("<H", payload, 14)[0]
@@ -231,21 +463,112 @@ def run_daemon(serial_dev, serial_baud, spk_vol):
     signal.signal(signal.SIGTERM, _sig)
 
     sm = BatteryStateMachine(spk_vol=spk_vol)
+    health = HealthVoiceMonitor(spk_vol=spk_vol)
     parser = MavlinkV2BatteryParser()
     serial_fd = None
-    ros_sub = None
+    ros_sub_bat = None
+    ros_sub_state = None
+    ros_sub_odom = None
+    ros_sub_lidar = None
     ros_inited = False
+    ros_alive = False
     mode = None
+
+    # Lightweight background ping thread for Mid-360s connectivity (works even without ROS)
+    def _lidar_ping_loop():
+        while not stop_event.is_set():
+            r = subprocess.run(
+                ["ping", "-c", "1", "-W", "1", "-I", DEFAULT_LIDAR_IFACE, DEFAULT_LIDAR_IP],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if r.returncode == 0:
+                health.on_lidar_alive()
+            stop_event.wait(2.5)
+
+    threading.Thread(target=_lidar_ping_loop, daemon=True).start()
 
     # Make ROS Python packages importable if launched from systemd without sourcing setup.bash
     for p in ("/opt/ros/noetic/lib/python3/dist-packages",):
         if os.path.isdir(p) and p not in sys.path:
             sys.path.append(p)
 
-    log(f"Started (serial={serial_dev}@{serial_baud}, vol={spk_vol}, thresholds={THRESHOLDS}%)")
+    log(f"Started (serial={serial_dev}@{serial_baud}, lidar={DEFAULT_LIDAR_IP}, vol={spk_vol}, thresholds={THRESHOLDS}%, health=on)")
+
+    def _ensure_ros_subs(want_mavros):
+        nonlocal ros_sub_bat, ros_sub_state, ros_sub_odom, ros_sub_lidar, ros_inited, ros_alive
+        try:
+            import rospy
+            from nav_msgs.msg import Odometry
+            from sensor_msgs.msg import BatteryState
+
+            rospy.get_master().getSystemState()
+            ros_alive = True
+            if not ros_inited:
+                rospy.init_node("battery_voice_alert", anonymous=True, disable_signals=True)
+                ros_inited = True
+
+            if ros_sub_odom is None:
+                def _odom_cb(msg):
+                    p = msg.pose.pose.position
+                    health.on_odom(p.x, p.y, p.z)
+                ros_sub_odom = rospy.Subscriber("/body_odometry", Odometry, _odom_cb, queue_size=5)
+                log("Subscribed to ROS /body_odometry")
+
+            if ros_sub_lidar is None:
+                def _lidar_cb(_msg):
+                    health.on_lidar_alive()
+                ros_sub_lidar = rospy.Subscriber("/livox/lidar", rospy.AnyMsg, _lidar_cb, queue_size=5)
+
+            if want_mavros:
+                if ros_sub_bat is None:
+                    def _bat_cb(msg):
+                        pct = msg.percentage * 100.0 if (math.isfinite(msg.percentage) and 0.0 <= msg.percentage <= 1.0) else None
+                        sm.feed(msg.voltage, pct)
+                        health.on_fcu_alive()
+                    ros_sub_bat = rospy.Subscriber("/mavros/battery", BatteryState, _bat_cb, queue_size=5)
+                    log("Subscribed to ROS /mavros/battery")
+
+                if ros_sub_state is None:
+                    try:
+                        from mavros_msgs.msg import State
+                        def _state_cb(msg):
+                            if msg.connected:
+                                health.on_fcu_status(msg.armed, msg.mode)
+                        ros_sub_state = rospy.Subscriber("/mavros/state", State, _state_cb, queue_size=5)
+                    except Exception:
+                        pass
+            else:
+                for sub_name in ("bat", "state"):
+                    if sub_name == "bat" and ros_sub_bat is not None:
+                        try:
+                            ros_sub_bat.unregister()
+                        except Exception:
+                            pass
+                        ros_sub_bat = None
+                    if sub_name == "state" and ros_sub_state is not None:
+                        try:
+                            ros_sub_state.unregister()
+                        except Exception:
+                            pass
+                        ros_sub_state = None
+        except Exception:
+            if ros_alive:
+                ros_alive = False
+                health.on_ros_down()
+            for sub in (ros_sub_bat, ros_sub_state, ros_sub_odom, ros_sub_lidar):
+                if sub is not None:
+                    try:
+                        sub.unregister()
+                    except Exception:
+                        pass
+            ros_sub_bat = ros_sub_state = ros_sub_odom = ros_sub_lidar = None
 
     while not stop_event.is_set():
         mavros_up = is_mavros_running()
+        _ensure_ros_subs(want_mavros=mavros_up)
+        health.tick(ros_alive)
 
         if mavros_up:
             # Immediately release serial port so MAVROS has exclusive access
@@ -259,34 +582,8 @@ def run_daemon(serial_dev, serial_baud, spk_vol):
 
             if mode != "ros":
                 mode = "ros"
-            if ros_sub is None:
-                try:
-                    import rospy
-                    from sensor_msgs.msg import BatteryState
-
-                    rospy.get_master().getSystemState()
-                    if not ros_inited:
-                        rospy.init_node("battery_voice_alert", anonymous=True, disable_signals=True)
-                        ros_inited = True
-
-                    def _cb(msg):
-                        pct = msg.percentage * 100.0 if (math.isfinite(msg.percentage) and 0.0 <= msg.percentage <= 1.0) else None
-                        sm.feed(msg.voltage, pct)
-
-                    ros_sub = rospy.Subscriber("/mavros/battery", BatteryState, _cb, queue_size=5)
-                    log("Subscribed to ROS /mavros/battery")
-                except Exception:
-                    pass
             stop_event.wait(0.5)
             continue
-
-        # MAVROS is not running -> tear down ROS subscriber if any, monitor serial directly
-        if ros_sub is not None:
-            try:
-                ros_sub.unregister()
-            except Exception:
-                pass
-            ros_sub = None
 
         if mode != "serial":
             mode = "serial"
@@ -310,7 +607,12 @@ def run_daemon(serial_dev, serial_baud, spk_vol):
             if r:
                 chunk = os.read(serial_fd, 512)
                 if chunk:
-                    for voltage, pct in parser.feed(chunk):
+                    bat_list = parser.feed(chunk)
+                    if parser.last_hb_status is not None:
+                        health.on_fcu_status(*parser.last_hb_status)
+                    elif parser.saw_heartbeat:
+                        health.on_fcu_alive()
+                    for voltage, pct in bat_list:
                         sm.feed(voltage, pct)
         except OSError:
             try:
@@ -329,6 +631,18 @@ def run_daemon(serial_dev, serial_baud, spk_vol):
 
 
 def run_self_test(spk_vol):
+    for name in (
+        "fcu_connected",
+        "fcu_disconnected",
+        "lidar_connected",
+        "lidar_disconnected",
+        "odom_ready",
+        "odom_lost",
+    ):
+        p = health_wav_path(name)
+        print(f"[test] Playing health alert: {p}", flush=True)
+        play_wav(p, spk_vol=spk_vol, blocking=True)
+        time.sleep(0.3)
     for thr in THRESHOLDS:
         p = wav_path_for(thr)
         print(f"[test] Playing {thr}% voice alert: {p}", flush=True)
