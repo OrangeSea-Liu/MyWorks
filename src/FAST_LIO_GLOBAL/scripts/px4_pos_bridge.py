@@ -59,6 +59,8 @@ class Px4PosBridge:
         self.hover_pose = None  # (x, y, z, yaw)
         self.last_cmd = None
         self.last_cmd_stamp = rospy.Time(0)
+        self.last_mission_pose = None  # (x, y, z, yaw) from /mission/takeoff_target
+        self.last_mission_stamp = rospy.Time(0)
         self.mode_tag = "INIT"
 
         self.pub_raw = rospy.Publisher(
@@ -71,6 +73,9 @@ class Px4PosBridge:
         )
         rospy.Subscriber("/body_odometry", Odometry, self._odom_cb, queue_size=10)
         rospy.Subscriber("/position_cmd", PositionCommand, self._cmd_cb, queue_size=10)
+        rospy.Subscriber(
+            "/mission/takeoff_target", PoseStamped, self._mission_pose_cb, queue_size=10
+        )
 
         rospy.loginfo(
             "[px4_pos_bridge] ready: rate=%.0fHz, z=[%.2f, %.2f]m, cmd_timeout=%.2fs, use_acc_ff=%s",
@@ -114,6 +119,14 @@ class Px4PosBridge:
             return
         self.last_cmd = msg
         self.last_cmd_stamp = rospy.Time.now()
+
+    def _mission_pose_cb(self, msg):
+        p = msg.pose.position
+        if not is_finite_vec3(p):
+            return
+        z = clamp(p.z, -0.20, self.max_height)
+        self.last_mission_pose = (p.x, p.y, z, quat_to_yaw(msg.pose.orientation))
+        self.last_mission_stamp = rospy.Time.now()
 
     def _current_pose(self, now):
         if self.has_fcu_pose and (now - self.fcu_pose_stamp).to_sec() < 1.0:
@@ -215,12 +228,20 @@ class Px4PosBridge:
             if self.hover_pose is None:
                 self.hover_pose = cur
 
+            mission_fresh = (
+                self.last_mission_pose is not None
+                and (now - self.last_mission_stamp).to_sec() <= self.cmd_timeout
+            )
             cmd_fresh = (
                 self.last_cmd is not None
                 and (now - self.last_cmd_stamp).to_sec() <= self.cmd_timeout
             )
 
-            if cmd_fresh:
+            if mission_fresh:
+                self.hover_pose = self.last_mission_pose
+                self._set_mode_tag("MISSION_TAKEOFF_HOLD")
+                self.pub_raw.publish(self._build_hover_msg(now, self.last_mission_pose))
+            elif cmd_fresh:
                 msg, clamped_pose = self._build_track_msg(now, self.last_cmd)
                 self.hover_pose = clamped_pose
                 self._set_mode_tag("TRACKING_EGO")
