@@ -3,6 +3,7 @@
 
 Features:
   - Offline Chinese voice alerts (flight/audio/*.wav):
+      * Remaining battery percentage once per system boot, after three valid samples.
       * 6S battery remaining thresholds: 75%, 50%, 25% (repeat every 30s below 25%).
       * Hardware link checks: FCU connected/disconnected, Mid-360 LiDAR connected/disconnected.
       * Localization checks: /body_odometry ready/lost (no false alarm when ROS stops).
@@ -24,6 +25,7 @@ import argparse
 import collections
 import math
 import os
+from pathlib import Path
 import select
 import signal
 import struct
@@ -89,13 +91,40 @@ def play_wav(path, spk_vol=DEFAULT_SPK_VOL, pulse_sink=DEFAULT_PULSE_SINK,
 
     def _run():
         with _PLAY_LOCK:
-            subprocess.run(["bash", "-c", cmd], env=env, check=False)
+            result = subprocess.run(["bash", "-c", cmd], env=env, check=False)
             time.sleep(0.25)
+            return result.returncode == 0
 
     if blocking:
-        _run()
+        return _run()
     else:
         threading.Thread(target=_run, daemon=True).start()
+
+
+def announce_boot_battery(percent, spk_vol):
+    # Serial diagnostics temporarily restart this service within the same boot.
+    marker = Path.home() / ".cache" / "drone_voice_monitor" / "battery_boot_id"
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if marker.exists() and marker.read_text().strip() == boot_id:
+            return
+    except OSError as exc:
+        log(f"Cannot check battery announcement marker: {exc}")
+        boot_id = None
+
+    path = os.path.join(AUDIO_DIR, "startup", f"{percent}.wav")
+    for delay in (0, 2, 5):
+        time.sleep(delay)
+        if play_wav(path, spk_vol=spk_vol, blocking=True):
+            log(f"Boot battery announcement played: {percent}%")
+            if boot_id:
+                try:
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.write_text(boot_id)
+                except OSError as exc:
+                    log(f"Cannot save battery announcement marker: {exc}")
+            return
+    log(f"Boot battery announcement failed: {percent}%")
 
 
 def is_mavros_running():
@@ -151,12 +180,13 @@ class BatteryStateMachine:
 
             if not self.initialized:
                 self.initialized = True
-                # If already well below a non-critical threshold at boot (e.g. booted at 64%),
-                # silently mark that higher threshold as passed so we don't falsely say "75%".
+                # Skip redundant milestones, but always keep the critical warning.
                 for thr in self.thresholds:
-                    if thr > self.lowest_thr and avg_pct < thr - 5.0:
+                    if thr > self.lowest_thr and avg_pct <= thr:
                         self.triggered[thr] = True
                 log(f"Initial battery: {avg_pct:.1f}% ({voltage:.2f} V)")
+                threading.Thread(target=announce_boot_battery,
+                                 args=(int(avg_pct + 0.5), self.spk_vol), daemon=True).start()
 
             played_this_tick = False
             for thr in reversed(self.thresholds):
