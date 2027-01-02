@@ -85,7 +85,7 @@ def play_wav(path, spk_vol=DEFAULT_SPK_VOL, pulse_sink=DEFAULT_PULSE_SINK,
     cmd = (
         f"amixer -q -c rockchipes8388 sset 'Speaker' on 2>/dev/null; "
         f"amixer -q -c rockchipes8388 sset 'Output 2' {int(spk_vol)},0 2>/dev/null; "
-        f'paplay --device="{pulse_sink}" "{path}" 2>/dev/null '
+        f'paplay --latency-msec=80 --device="{pulse_sink}" "{path}" 2>/dev/null '
         f'|| aplay -q -D "{alsa_dev}" "{path}" 2>/dev/null'
     )
 
@@ -141,6 +141,190 @@ def is_mavros_running():
     except OSError:
         pass
     return False
+
+
+def is_external_flight_stack_running():
+    """Check if fastlio_mapping_global or mavros_node is already running."""
+    targets = {"mavros_node", "fastlio_mapping"}
+    try:
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                with open(os.path.join(entry.path, "comm"), "r") as f:
+                    if f.read().strip() in targets:
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
+class RcStackController:
+    """Controls onboard localization & planning stack (run_flight.sh fly) via RC CH6 3-way switch.
+
+    CH6 mapping (aligned with PX4 RC_MAP_OFFB_SW=6, RC_OFFB_TH=0.75):
+      - Gear 1 (PWM < 1280, ~1075)  : Stop localization stack (ONLY when DISARMED).
+      - Gear 2 (1350 <= PWM <= 1680): Start localization stack (manual/POSCTL ready).
+      - Gear 3 (PWM > 1750, ~1913)  : Keep localization stack running + PX4 enters OFFBOARD.
+    """
+
+    CH6_OFF_MAX = 1280
+    CH6_ON_MIN = 1350
+    DEBOUNCE_START_SEC = 0.6
+    DEBOUNCE_STOP_SEC = 0.8
+    RESTART_COOLDOWN_SEC = 6.0
+
+    def __init__(self, spk_vol=DEFAULT_SPK_VOL):
+        self.spk_vol = spk_vol
+        self.root_dir = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
+        self.flight_script = os.path.join(self.root_dir, "flight", "run_flight.sh")
+        self.lock = threading.Lock()
+        self.proc = None
+        self.want_on_since = None
+        self.want_off_since = None
+        self.last_stop_t = 0.0
+        self.warned_armed_hold = False
+        self.logged_external = False
+
+    @staticmethod
+    def is_rc_valid(channels):
+        if not channels or len(channels) < 8:
+            return False
+        ch3, ch5, ch6, ch7, ch8 = channels[2], channels[4], channels[5], channels[6], channels[7]
+        # Reject receiver failsafe when RC transmitter is powered OFF (CH3=875, CH5..8=1514)
+        if not (980 <= ch3 <= 2150 and 950 <= ch6 <= 2150):
+            return False
+        if (1495 <= ch5 <= 1535 and 1495 <= ch6 <= 1535
+                and 1495 <= ch7 <= 1535 and 1495 <= ch8 <= 1535):
+            return False
+        return True
+
+    def is_managed_alive(self):
+        with self.lock:
+            if self.proc is not None:
+                if self.proc.poll() is None:
+                    return True
+                log(f"Managed flight stack exited with code {self.proc.returncode}")
+                self.proc = None
+            return False
+
+    def update(self, channels, armed, close_serial_cb, on_ros_down_cb):
+        if not self.is_rc_valid(channels):
+            self.want_on_since = None
+            self.want_off_since = None
+            return
+
+        ch6 = channels[5]
+        now = time.monotonic()
+        alive = self.is_managed_alive()
+
+        # Gear 2 (localization ON) or Gear 3 (localization ON + PX4 OFFBOARD)
+        if ch6 >= self.CH6_ON_MIN:
+            self.want_off_since = None
+            self.warned_armed_hold = False
+            if alive:
+                self.want_on_since = None
+                return
+            if (now - self.last_stop_t) < self.RESTART_COOLDOWN_SEC:
+                return
+            if self.want_on_since is None:
+                self.want_on_since = now
+                return
+            if (now - self.want_on_since) >= self.DEBOUNCE_START_SEC:
+                self.want_on_since = None
+                if is_external_flight_stack_running():
+                    if not self.logged_external:
+                        log("RC CH6 ON: flight stack already running externally; adopting monitor")
+                        self.logged_external = True
+                    return
+                self.logged_external = False
+                self._start_stack(ch6, close_serial_cb)
+
+        # Gear 1 (localization OFF)
+        elif ch6 <= self.CH6_OFF_MAX:
+            self.want_on_since = None
+            self.logged_external = False
+            if not alive:
+                self.want_off_since = None
+                return
+            # CRITICAL FLIGHT SAFETY LOCK: never kill localization while armed in mid-air!
+            if armed is not False:
+                self.want_off_since = None
+                if not self.warned_armed_hold:
+                    log(f"RC CH6={ch6} (OFF) ignored because FCU is ARMED; keeping localization alive until DISARMED")
+                    self.warned_armed_hold = True
+                return
+            if self.want_off_since is None:
+                self.want_off_since = now
+                return
+            if (now - self.want_off_since) >= self.DEBOUNCE_STOP_SEC:
+                self.want_off_since = None
+                self._stop_stack(ch6, on_ros_down_cb)
+        else:
+            self.want_on_since = None
+            self.want_off_since = None
+
+    def _start_stack(self, ch6, close_serial_cb):
+        log(f"RC CH6={ch6} -> starting onboard localization stack ({self.flight_script} fly)")
+        close_serial_cb()
+        start_wav = health_wav_path("odom_starting")
+        if os.path.isfile(start_wav):
+            play_wav(start_wav, spk_vol=self.spk_vol)
+        env = os.environ.copy()
+        for k in ("ROS_MASTER_URI", "ROS_IP", "ROS_HOSTNAME"):
+            env.pop(k, None)
+        try:
+            proc = subprocess.Popen(
+                [self.flight_script, "fly"],
+                cwd=self.root_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            with self.lock:
+                self.proc = proc
+            log(f"Spawned flight stack pid={proc.pid}")
+        except OSError as exc:
+            log(f"Failed to start flight stack: {exc}")
+
+    def _stop_stack(self, ch6, on_ros_down_cb):
+        with self.lock:
+            proc = self.proc
+            self.proc = None
+            self.last_stop_t = time.monotonic()
+        if proc is None or proc.poll() is not None:
+            return
+        log(f"RC CH6={ch6} (DISARMED) -> stopping onboard localization stack pid={proc.pid}")
+        on_ros_down_cb()
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGINT)
+        except OSError:
+            pass
+        t0 = time.monotonic()
+        while proc.poll() is None and (time.monotonic() - t0) < 5.0:
+            time.sleep(0.15)
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except OSError:
+                pass
+            t1 = time.monotonic()
+            while proc.poll() is None and (time.monotonic() - t1) < 2.0:
+                time.sleep(0.1)
+        if proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except OSError:
+                pass
+        log("Onboard localization stack stopped cleanly")
+        stop_wav = health_wav_path("odom_stopped")
+        if os.path.isfile(stop_wav):
+            play_wav(stop_wav, spk_vol=self.spk_vol)
 
 
 class BatteryStateMachine:
@@ -419,18 +603,34 @@ class HealthVoiceMonitor:
                         play_wav(health_wav_path("disk_low"), spk_vol=self.spk_vol)
 
 
+_CRC_TBL = []
+for _b in range(256):
+    _c = _b
+    _c ^= (_c << 4) & 0xFF
+    _CRC_TBL.append(((_c << 8) ^ (_c << 3) ^ (_c >> 4)) & 0xFFFF)
+
+
+def _x25_crc(data, crc_extra):
+    crc = 0xFFFF
+    for b in data:
+        crc = ((crc >> 8) ^ _CRC_TBL[(b ^ crc) & 0xFF]) & 0xFFFF
+    return ((crc >> 8) ^ _CRC_TBL[(crc_extra ^ crc) & 0xFF]) & 0xFFFF
+
+
 class MavlinkV2BatteryParser:
-    """Minimal zero-dependency parser for MAVLink v2 HEARTBEAT (0) and SYS_STATUS (1)."""
+    """Minimal zero-dependency parser for MAVLink v2 HEARTBEAT (0), SYS_STATUS (1), and RC_CHANNELS (65)."""
 
     def __init__(self):
         self.buf = bytearray()
         self.saw_heartbeat = False
         self.last_hb_status = None  # (armed, mode_str)
+        self.last_rc_channels = None  # tuple of uint16 PWM values
 
     def feed(self, chunk):
         results = []
         self.saw_heartbeat = False
         self.last_hb_status = None
+        self.last_rc_channels = None
         self.buf.extend(chunk)
         # Keep buffer bounded
         if len(self.buf) > 4096:
@@ -442,34 +642,44 @@ class MavlinkV2BatteryParser:
             if self.buf[i] != 0xFD:
                 i += 1
                 continue
-            if i + 10 > n:
+            if i + 12 > n:
                 break
             plen = self.buf[i + 1]
             incompat = self.buf[i + 2]
+            if incompat & ~0x01:
+                i += 1
+                continue
             sig_len = 13 if (incompat & 0x01) else 0
             total_len = 10 + plen + 2 + sig_len
             if i + total_len > n:
                 break
             msgid = self.buf[i + 7] | (self.buf[i + 8] << 8) | (self.buf[i + 9] << 16)
-            if msgid == 0 and plen >= 7:  # HEARTBEAT
-                payload = self.buf[i + 10 : i + 10 + plen]
-                custom_mode = struct.unpack_from("<I", payload, 0)[0]
-                mtype = payload[4]
-                base_mode = payload[6]
-                # Ignore GCS heartbeats (mtype == 6)
-                if mtype != 6:
+            rx_crc = self.buf[i + 10 + plen] | (self.buf[i + 11 + plen] << 8)
+            if msgid == 0 and plen >= 7:  # HEARTBEAT (crc_extra=50)
+                if _x25_crc(self.buf[i + 1 : i + 10 + plen], 50) == rx_crc:
+                    payload = self.buf[i + 10 : i + 10 + plen]
+                    custom_mode = struct.unpack_from("<I", payload, 0)[0]
+                    mtype = payload[4]
+                    base_mode = payload[6]
+                    if mtype != 6:
+                        self.saw_heartbeat = True
+                        armed = bool(base_mode & 0x80)
+                        self.last_hb_status = (armed, px4_custom_mode_to_name(custom_mode))
+            elif msgid == 1 and plen >= 16:  # SYS_STATUS (crc_extra=124)
+                if _x25_crc(self.buf[i + 1 : i + 10 + plen], 124) == rx_crc:
                     self.saw_heartbeat = True
-                    armed = bool(base_mode & 0x80)
-                    self.last_hb_status = (armed, px4_custom_mode_to_name(custom_mode))
-            elif msgid == 1 and plen >= 16:  # SYS_STATUS
-                self.saw_heartbeat = True
-                payload = self.buf[i + 10 : i + 10 + plen]
-                # voltage_battery: uint16 mV at offset 14; battery_remaining: int8 % at offset 30
-                v_mv = struct.unpack_from("<H", payload, 14)[0]
-                rem = struct.unpack_from("<b", payload, 30)[0] if plen >= 31 else -1
-                if v_mv != 0xFFFF and v_mv > 5000:
-                    pct = float(rem) if 0 <= rem <= 100 else None
-                    results.append((v_mv / 1000.0, pct))
+                    payload = self.buf[i + 10 : i + 10 + plen]
+                    v_mv = struct.unpack_from("<H", payload, 14)[0]
+                    rem = struct.unpack_from("<b", payload, 30)[0] if plen >= 31 else -1
+                    if v_mv != 0xFFFF and v_mv > 5000:
+                        pct = float(rem) if 0 <= rem <= 100 else None
+                        results.append((v_mv / 1000.0, pct))
+            elif msgid == 65 and plen >= 20:  # RC_CHANNELS (crc_extra=118)
+                if _x25_crc(self.buf[i + 1 : i + 10 + plen], 118) == rx_crc:
+                    self.saw_heartbeat = True
+                    payload = bytes(self.buf[i + 10 : i + 10 + plen]).ljust(42, b"\x00")
+                    chans = struct.unpack_from("<18H", payload, 4)
+                    self.last_rc_channels = chans
             i += total_len
 
         if i > 0:
@@ -499,15 +709,26 @@ def run_daemon(serial_dev, serial_baud, spk_vol):
 
     sm = BatteryStateMachine(spk_vol=spk_vol)
     health = HealthVoiceMonitor(spk_vol=spk_vol)
+    rc_ctrl = RcStackController(spk_vol=spk_vol)
     parser = MavlinkV2BatteryParser()
     serial_fd = None
     ros_sub_bat = None
     ros_sub_state = None
+    ros_sub_rc = None
     ros_sub_odom = None
     ros_sub_lidar = None
     ros_inited = False
     ros_alive = False
     mode = None
+
+    def _close_serial():
+        nonlocal serial_fd
+        if serial_fd is not None:
+            try:
+                os.close(serial_fd)
+            except OSError:
+                pass
+            serial_fd = None
 
     # Lightweight background ping thread for Mid-360s connectivity (works even without ROS)
     def _lidar_ping_loop():
@@ -529,10 +750,10 @@ def run_daemon(serial_dev, serial_baud, spk_vol):
         if os.path.isdir(p) and p not in sys.path:
             sys.path.append(p)
 
-    log(f"Started (serial={serial_dev}@{serial_baud}, lidar={DEFAULT_LIDAR_IP}, vol={spk_vol}, thresholds={THRESHOLDS}%, health=on)")
+    log(f"Started (serial={serial_dev}@{serial_baud}, lidar={DEFAULT_LIDAR_IP}, vol={spk_vol}, thresholds={THRESHOLDS}%, health=on, rc_ch6_stack=on)")
 
     def _ensure_ros_subs(want_mavros):
-        nonlocal ros_sub_bat, ros_sub_state, ros_sub_odom, ros_sub_lidar, ros_inited, ros_alive
+        nonlocal ros_sub_bat, ros_sub_state, ros_sub_rc, ros_sub_odom, ros_sub_lidar, ros_inited, ros_alive
         try:
             import rospy
             from nav_msgs.msg import Odometry
@@ -574,50 +795,63 @@ def run_daemon(serial_dev, serial_baud, spk_vol):
                         ros_sub_state = rospy.Subscriber("/mavros/state", State, _state_cb, queue_size=5)
                     except Exception:
                         pass
+
+                if ros_sub_rc is None:
+                    try:
+                        from mavros_msgs.msg import RCIn
+                        def _rc_cb(msg):
+                            rc_ctrl.update(msg.channels, health.last_armed, _close_serial, health.on_ros_down)
+                        ros_sub_rc = rospy.Subscriber("/mavros/rc/in", RCIn, _rc_cb, queue_size=5)
+                        log("Subscribed to ROS /mavros/rc/in")
+                    except Exception:
+                        pass
             else:
-                for sub_name in ("bat", "state"):
-                    if sub_name == "bat" and ros_sub_bat is not None:
+                for sub_attr in ("bat", "state", "rc"):
+                    if sub_attr == "bat" and ros_sub_bat is not None:
                         try:
                             ros_sub_bat.unregister()
                         except Exception:
                             pass
                         ros_sub_bat = None
-                    if sub_name == "state" and ros_sub_state is not None:
+                    if sub_attr == "state" and ros_sub_state is not None:
                         try:
                             ros_sub_state.unregister()
                         except Exception:
                             pass
                         ros_sub_state = None
+                    if sub_attr == "rc" and ros_sub_rc is not None:
+                        try:
+                            ros_sub_rc.unregister()
+                        except Exception:
+                            pass
+                        ros_sub_rc = None
         except Exception:
             if ros_alive:
                 ros_alive = False
                 health.on_ros_down()
-            for sub in (ros_sub_bat, ros_sub_state, ros_sub_odom, ros_sub_lidar):
+            for sub in (ros_sub_bat, ros_sub_state, ros_sub_rc, ros_sub_odom, ros_sub_lidar):
                 if sub is not None:
                     try:
                         sub.unregister()
                     except Exception:
                         pass
-            ros_sub_bat = ros_sub_state = ros_sub_odom = ros_sub_lidar = None
+            ros_sub_bat = ros_sub_state = ros_sub_rc = ros_sub_odom = ros_sub_lidar = None
 
     while not stop_event.is_set():
         mavros_up = is_mavros_running()
+        stack_booting = rc_ctrl.is_managed_alive()
         _ensure_ros_subs(want_mavros=mavros_up)
         health.tick(ros_alive)
 
-        if mavros_up:
+        if mavros_up or stack_booting:
             # Immediately release serial port so MAVROS has exclusive access
             if serial_fd is not None:
-                try:
-                    os.close(serial_fd)
-                except OSError:
-                    pass
-                serial_fd = None
-                log("Released serial port for mavros_node; switching to ROS /mavros/battery")
+                _close_serial()
+                log("Released serial port for mavros_node; switching to ROS /mavros/*")
 
             if mode != "ros":
                 mode = "ros"
-            stop_event.wait(0.5)
+            stop_event.wait(0.3)
             continue
 
         if mode != "serial":
@@ -649,19 +883,13 @@ def run_daemon(serial_dev, serial_baud, spk_vol):
                         health.on_fcu_alive()
                     for voltage, pct in bat_list:
                         sm.feed(voltage, pct)
+                    if parser.last_rc_channels is not None:
+                        rc_ctrl.update(parser.last_rc_channels, health.last_armed, _close_serial, health.on_ros_down)
         except OSError:
-            try:
-                os.close(serial_fd)
-            except OSError:
-                pass
-            serial_fd = None
+            _close_serial()
             stop_event.wait(1.0)
 
-    if serial_fd is not None:
-        try:
-            os.close(serial_fd)
-        except OSError:
-            pass
+    _close_serial()
     log("Stopped cleanly")
 
 
