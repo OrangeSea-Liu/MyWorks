@@ -1,8 +1,8 @@
 # MyWorks 项目上下文与协作规范（Codex 自动加载）
 
 ## 1. 当前主线任务记忆
-本仓库当前正在推进 **Mid-360 激光雷达 + REVE 毫米波雷达联合 IESKF 紧耦合定位（`FAST_LIO_GLOBAL`）**，下一步重点是**接入 EGO-Planner 并实现“长距离精确绝对航点 / 返航精准降落”所需的后端回环与 REP-105 两层坐标系隔离（`map → odom/planning_map → base_link`）**。  
-**开始工作前，请先阅读完整交接文档**：`CODEX_HANDOFF.md`（包含已验证通过的联合 IESKF 实测数据、飞行上限 `2.0 m/s` 约束、已排除的踩坑方案、REP-105 后端回环架构与 EGO-Planner 折返防假墙要求）。
+本仓库当前已进入 **Mid-360s + PX4（Pixhawk 6C）+ FAST-LIO2 + EGO-Planner 实机自主飞行联调与实飞验收阶段**（已完成电源主干路修复、抗 19 Hz 震荡 PID 整定与 30s 悬停验证、遥控器 `CH6` 三段拨杆一键启停定位栈/切入 OFFBOARD、7 重控制桥接安全锁以及 `auto_mission.py` 状态机闭环验证）。  
+早期隧道联合 IESKF 与 REP-105 后端回环记录归档于 `CODEX_HANDOFF.md`。
 
 ## 2. 编译与环境约定
 - 仅重编本包且使用 8 核并行：`source /opt/ros/noetic/setup.bash && catkin_make --pkg fast_lio_global -j8`
