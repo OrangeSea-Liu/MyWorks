@@ -81,10 +81,15 @@ class BodyKinematicsNode:
             return
         acc = np.array([s[1] for s in samples])
         gyro = np.array([s[2] for s in samples])
-        if not (np.all(np.abs(np.linalg.norm(acc, axis=1) - 1) < 0.10)
-                and np.all(np.linalg.norm(gyro, axis=1) < 0.15)):
+        acc_mean = acc.mean(axis=0)
+        # Mid-360s internal prism motor vibration produces ~0.10-0.12g AC ripple while stationary
+        # (mean norm remains ~0.998g), so check mean norm tightly and per-sample shock loosely.
+        if not (abs(np.linalg.norm(acc_mean) - 1.0) < 0.08
+                and np.all(np.abs(np.linalg.norm(acc, axis=1) - 1.0) < 0.25)
+                and np.linalg.norm(gyro.mean(axis=0)) < 0.08
+                and np.all(np.linalg.norm(gyro, axis=1) < 0.18)):
             return
-        up = world_from_imu @ acc.mean(axis=0)
+        up = world_from_imu @ acc_mean
         if np.linalg.norm(up) < 0.9:
             return
         up /= np.linalg.norm(up)
