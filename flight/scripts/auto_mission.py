@@ -27,13 +27,17 @@ Usage:
 import argparse
 import math
 import os
+import signal
+import socket
 import subprocess
 import sys
 import time
+from urllib.parse import urlparse
 import rospy
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import BatteryState
+from std_msgs.msg import Bool
 from mavros_msgs.msg import State, PositionTarget
 from mavros_msgs.srv import CommandBool, SetMode
 
@@ -55,7 +59,7 @@ def play_voice(name, spk_vol=DEFAULT_SPK_VOL, blocking=True):
     cmd = (
         f"amixer -q -c rockchipes8388 sset 'Speaker' on 2>/dev/null; "
         f"amixer -q -c rockchipes8388 sset 'Output 2' {int(spk_vol)},0 2>/dev/null; "
-        f'paplay --device="{DEFAULT_PULSE_SINK}" "{path}" 2>/dev/null '
+        f'paplay --latency-msec=80 --device="{DEFAULT_PULSE_SINK}" "{path}" 2>/dev/null '
         f'|| aplay -q -D "{DEFAULT_ALSA_DEV}" "{path}" 2>/dev/null'
     )
     if blocking:
@@ -111,9 +115,11 @@ class AutoMission:
         self.fcu_pose = None
         self.fcu_t = 0.0
         self.raw_count = 0
+        self.abort_requested = False
 
         self.pub_takeoff = rospy.Publisher("/mission/takeoff_target", PoseStamped, queue_size=10)
         self.pub_goal = rospy.Publisher("/move_base_simple/goal", PoseStamped, queue_size=5)
+        self.pub_emerg = rospy.Publisher("/flight/emergency_hover", Bool, queue_size=2)
 
         rospy.Subscriber("/mavros/state", State, self._cb_state, queue_size=10)
         rospy.Subscriber("/mavros/battery", BatteryState, self._cb_bat, queue_size=10)
@@ -228,9 +234,11 @@ class AutoMission:
     def land_and_disarm(self):
         self.log("5/5 切入 AUTO.LAND 缓慢降落...")
         try:
-            self._call_set_mode("AUTO.LAND")
+            if not self._call_set_mode("AUTO.LAND"):
+                raise RuntimeError("set_mode returned False")
         except Exception as exc:
-            rospy.logerr(f"[auto_mission] 切 AUTO.LAND 失败: {exc}")
+            rospy.logerr(f"[auto_mission] 切 AUTO.LAND 失败 ({exc})，立即触发软件原地悬停锁!")
+            self.pub_emerg.publish(Bool(data=True))
             return False
 
         t0 = time.monotonic()
@@ -246,8 +254,16 @@ class AutoMission:
         rospy.logwarn("[auto_mission] 等待自动上锁超时 (35s)，请飞手手动确认上锁!")
         return False
 
+    def _handle_user_abort(self):
+        rospy.logwarn("[auto_mission] 收到 Ctrl+C 中止信号!")
+        if self.state.armed and self.state.mode == "OFFBOARD":
+            return self.land_and_disarm()
+        return False
+
     def run(self, execute=False):
         if not self.preflight_check():
+            return False
+        if self.abort_requested:
             return False
 
         if not execute:
@@ -261,6 +277,8 @@ class AutoMission:
         self.log(f"2/5 准备切入 OFFBOARD 并解锁（起点 z={z0:.2f}m -> 目标起飞高度 {target_z:.2f}m）...")
         rate = rospy.Rate(20)
         for _ in range(15):
+            if self.abort_requested:
+                return False
             self.pub_takeoff.publish(make_pose(x0, y0, z0, yaw0))
             rate.sleep()
 
@@ -268,9 +286,11 @@ class AutoMission:
             rospy.logerr("[auto_mission] 请求 OFFBOARD 失败!")
             return False
         t_wait = time.monotonic()
-        while not rospy.is_shutdown() and self.state.mode != "OFFBOARD" and (time.monotonic() - t_wait) < 3.0:
+        while not rospy.is_shutdown() and not self.abort_requested and self.state.mode != "OFFBOARD" and (time.monotonic() - t_wait) < 3.0:
             self.pub_takeoff.publish(make_pose(x0, y0, z0, yaw0))
             rate.sleep()
+        if self.abort_requested:
+            return False
         if self.state.mode != "OFFBOARD":
             rospy.logerr(f"[auto_mission] 未进入 OFFBOARD (当前={self.state.mode})，中止起飞!")
             return False
@@ -279,9 +299,11 @@ class AutoMission:
             rospy.logerr("[auto_mission] 解锁被飞控拒绝（请检查遥控器/安全开关/预飞检查）!")
             return False
         t_wait = time.monotonic()
-        while not rospy.is_shutdown() and not self.state.armed and (time.monotonic() - t_wait) < 3.0:
+        while not rospy.is_shutdown() and not self.abort_requested and not self.state.armed and (time.monotonic() - t_wait) < 3.0:
             self.pub_takeoff.publish(make_pose(x0, y0, z0, yaw0))
             rate.sleep()
+        if self.abort_requested:
+            return self._handle_user_abort()
         if not self.state.armed:
             rospy.logerr("[auto_mission] 解锁超时，中止!")
             return False
@@ -291,6 +313,8 @@ class AutoMission:
         t_start = time.monotonic()
         reached_t = None
         while not rospy.is_shutdown():
+            if self.abort_requested:
+                return self._handle_user_abort()
             if self._pilot_took_over():
                 return False
             if self._odom_lost():
@@ -316,10 +340,15 @@ class AutoMission:
                 return self.land_and_disarm()
             rate.sleep()
 
+        if self.abort_requested:
+            return self._handle_user_abort()
+
         # 4. EGO-Planner autonomous waypoint cruise
         # Stop publishing /mission/takeoff_target so px4_pos_bridge yields to /position_cmd
         rospy.sleep(0.6)
         for idx, (gx, gy) in enumerate(self.waypoints, start=1):
+            if self.abort_requested:
+                return self._handle_user_abort()
             cur_x, cur_y = self.odom_pose[0], self.odom_pose[1]
             dist0 = math.hypot(gx - cur_x, gy - cur_y)
             timeout_s = max(20.0, dist0 / 0.25 + 15.0)
@@ -330,6 +359,8 @@ class AutoMission:
             dwell_t = None
             r10 = rospy.Rate(10)
             while not rospy.is_shutdown():
+                if self.abort_requested:
+                    return self._handle_user_abort()
                 if self._pilot_took_over():
                     return False
                 if self._odom_lost():
@@ -369,6 +400,18 @@ def parse_waypoints(args):
     return [(args.goal[0], args.goal[1])]
 
 
+def _is_ros_master_online(timeout_s=1.5):
+    uri = os.environ.get("ROS_MASTER_URI", "http://127.0.0.1:11311")
+    parsed = urlparse(uri)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 11311
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser(description="One-button autonomous mission runner (preflight -> arm -> takeoff -> EGO -> land -> disarm)")
     ap.add_argument("--goal", type=float, nargs=2, default=[2.0, 0.0], metavar=("X", "Y"),
@@ -381,7 +424,16 @@ def main():
     ap.add_argument("--execute", action="store_true", help="Actually arm and fly (omit for safe preflight dry-run)")
     args, _ = ap.parse_known_args()
 
-    rospy.init_node("auto_mission", anonymous=True)
+    if not _is_ros_master_online():
+        print(
+            "[ERROR] [auto_mission] 未检测到定位与飞控栈运行 (roscore 未启动)!\n"
+            "  -> 请先将遥控器 CH6 拨到 2 档（中档）开启定位（或手动运行 ./flight/run_flight.sh fly），\n"
+            "     听到“定位已就绪”后再执行本命令。",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    rospy.init_node("auto_mission", anonymous=True, disable_signals=True)
     wps = parse_waypoints(args)
     mission = AutoMission(
         waypoints=wps,
@@ -389,7 +441,18 @@ def main():
         min_voltage=args.min_voltage,
         arrive_radius=args.arrive_radius,
     )
+
+    def _on_sig(_signum, _frame):
+        if mission.abort_requested:
+            # Second Ctrl+C forces hard exit
+            sys.exit(130)
+        mission.abort_requested = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
     ok = mission.run(execute=args.execute)
+    rospy.signal_shutdown("mission finished")
     sys.exit(0 if ok else 1)
 
 
