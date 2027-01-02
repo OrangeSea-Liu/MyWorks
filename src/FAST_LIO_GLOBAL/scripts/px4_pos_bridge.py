@@ -19,7 +19,7 @@ import rospy
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool
-from mavros_msgs.msg import PositionTarget, State
+from mavros_msgs.msg import ExtendedState, PositionTarget, State
 from quadrotor_msgs.msg import PositionCommand
 
 
@@ -54,8 +54,14 @@ class Px4PosBridge:
         self.max_pos_jump = rospy.get_param("~max_pos_jump", 0.80)
         self.max_yaw_rate = rospy.get_param("~max_yaw_rate", 0.78)  # ~45 deg/s smooth yaw limit
         self.use_acc_ff = rospy.get_param("~use_acc_ff", False)
+        self.ground_idle_lock_en = rospy.get_param("~ground_idle_lock_en", True)
+        self.ground_takeoff_min_z = rospy.get_param("~ground_takeoff_min_z", 0.18)
+        self.ground_idle_vz = rospy.get_param("~ground_idle_vz", -0.50)
 
         self.fcu_state = State()
+        self.landed_state = ExtendedState.LANDED_STATE_UNDEFINED
+        self.disarmed_z = 0.0
+        self.airborne_latched = False
         self.has_fcu_pose = False
         self.fcu_pose = None  # (x, y, z, yaw)
         self.fcu_pose_stamp = rospy.Time(0)
@@ -82,6 +88,9 @@ class Px4PosBridge:
 
         rospy.Subscriber("/mavros/state", State, self._state_cb, queue_size=10)
         rospy.Subscriber(
+            "/mavros/extended_state", ExtendedState, self._ext_state_cb, queue_size=10
+        )
+        rospy.Subscriber(
             "/mavros/local_position/pose", PoseStamped, self._fcu_pose_cb, queue_size=10
         )
         rospy.Subscriber("/body_odometry", Odometry, self._odom_cb, queue_size=10)
@@ -107,6 +116,9 @@ class Px4PosBridge:
 
     def _state_cb(self, msg):
         self.fcu_state = msg
+
+    def _ext_state_cb(self, msg):
+        self.landed_state = msg.landed_state
 
     def _fcu_pose_cb(self, msg):
         p = msg.pose.position
@@ -186,6 +198,55 @@ class Px4PosBridge:
         msg.position.x, msg.position.y, msg.position.z, msg.yaw = pose
         return msg
 
+    def _build_ground_idle_msg(self, now, yaw):
+        """Downward velocity setpoint with IGNORE_P* keeps PX4 in landed ground-idle (no motor ramp-up)."""
+        msg = PositionTarget()
+        msg.header.stamp = now
+        msg.coordinate_frame = PositionTarget.FRAME_LOCAL_NED
+        msg.type_mask = (
+            PositionTarget.IGNORE_PX
+            | PositionTarget.IGNORE_PY
+            | PositionTarget.IGNORE_PZ
+            | PositionTarget.IGNORE_AFX
+            | PositionTarget.IGNORE_AFY
+            | PositionTarget.IGNORE_AFZ
+            | PositionTarget.IGNORE_YAW_RATE
+        )
+        msg.velocity.x = 0.0
+        msg.velocity.y = 0.0
+        msg.velocity.z = min(-0.20, float(self.ground_idle_vz))
+        msg.yaw = yaw
+        return msg
+
+    def _update_airborne_latch(self, cur, mission_fresh, in_offboard):
+        if not self.ground_idle_lock_en:
+            self.airborne_latched = True
+            return
+        if not self.fcu_state.armed:
+            self.airborne_latched = False
+            if cur is not None:
+                self.disarmed_z = cur[2]
+            return
+        if self.airborne_latched:
+            return
+        if mission_fresh:
+            self.airborne_latched = True
+            rospy.loginfo("[px4_pos_bridge] Ground idle lock released by /mission/takeoff_target.")
+            return
+        if cur is not None:
+            rel_z = cur[2] - self.disarmed_z
+            if rel_z >= self.ground_takeoff_min_z:
+                self.airborne_latched = True
+                rospy.loginfo(
+                    "[px4_pos_bridge] Ground idle lock released (airborne rel_z=%.2fm >= %.2fm).",
+                    rel_z,
+                    self.ground_takeoff_min_z,
+                )
+                return
+            if not in_offboard and self.landed_state == ExtendedState.LANDED_STATE_IN_AIR and rel_z >= 0.10:
+                self.airborne_latched = True
+                rospy.loginfo("[px4_pos_bridge] Ground idle lock released (FCU IN_AIR before OFFBOARD).")
+
     def _build_track_msg(self, now, cmd):
         x = cmd.position.x
         y = cmd.position.y
@@ -245,6 +306,11 @@ class Px4PosBridge:
             now = rospy.Time.now()
             cur = self._current_pose(now)
             in_offboard = self.fcu_state.mode == "OFFBOARD"
+            mission_fresh = (
+                self.last_mission_pose is not None
+                and (now - self.last_mission_stamp).to_sec() <= self.cmd_timeout
+            )
+            self._update_airborne_latch(cur, mission_fresh, in_offboard)
 
             if not in_offboard:
                 self.was_offboard = False
@@ -253,8 +319,15 @@ class Px4PosBridge:
                     self.blocked_traj_id = self.last_cmd.trajectory_id
                 if cur is not None:
                     self.hover_pose = cur
-                    self._set_mode_tag("STANDBY", f"fcu_mode={self.fcu_state.mode or 'UNKNOWN'}")
-                    self.pub_raw.publish(self._build_hover_msg(now, self.hover_pose))
+                    if mission_fresh:
+                        self._set_mode_tag("STANDBY_MISSION", f"fcu_mode={self.fcu_state.mode or 'UNKNOWN'}")
+                        self.pub_raw.publish(self._build_hover_msg(now, self.last_mission_pose))
+                    elif not self.airborne_latched:
+                        self._set_mode_tag("STANDBY_GROUND_IDLE", f"fcu_mode={self.fcu_state.mode or 'UNKNOWN'}")
+                        self.pub_raw.publish(self._build_ground_idle_msg(now, cur[3]))
+                    else:
+                        self._set_mode_tag("STANDBY", f"fcu_mode={self.fcu_state.mode or 'UNKNOWN'}")
+                        self.pub_raw.publish(self._build_hover_msg(now, self.hover_pose))
                 else:
                     rospy.logwarn_throttle(5.0, "[px4_pos_bridge] waiting for FCU pose or /body_odometry...")
                 rate.sleep()
@@ -279,6 +352,17 @@ class Px4PosBridge:
             if self.hover_pose is None:
                 self.hover_pose = cur
 
+            # Ground safety guard: if armed/switched to OFFBOARD on the ground without auto_mission takeoff,
+            # send downward velocity setpoint so motors stay at idle and FCU remains in landed state.
+            if not self.airborne_latched and not mission_fresh:
+                yaw_now = cur[3] if cur is not None else self.hover_pose[3]
+                if cur is not None:
+                    self.hover_pose = cur
+                self._set_mode_tag("GROUND_IDLE_LOCK", "on ground without takeoff command; keeping motors at idle")
+                self.pub_raw.publish(self._build_ground_idle_msg(now, yaw_now))
+                rate.sleep()
+                continue
+
             # Highest-priority software guard: mandatory emergency hover
             if self.emergency_hover:
                 self._set_mode_tag("EMERGENCY_HOVER", "/flight/emergency_hover=True")
@@ -286,10 +370,6 @@ class Px4PosBridge:
                 rate.sleep()
                 continue
 
-            mission_fresh = (
-                self.last_mission_pose is not None
-                and (now - self.last_mission_stamp).to_sec() <= self.cmd_timeout
-            )
             planner_alive = (
                 not self.has_planner_hb
                 or (now - self.last_planner_hb_stamp).to_sec() <= self.planner_timeout
